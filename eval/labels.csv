@@ -1,0 +1,6 @@
+paper,method,dataset,metric,value,limitations
+ai_text_detection_review.pdf,Survey of statistical watermarking and classifier-based detectors,N/A (review),N/A,,Lack of cross-domain robustness and vulnerability to paraphrasing attacks
+detectrl_benchmark.pdf,DetectRL benchmark with statistical and fine-tuned detectors,DetectRL,AUROC,99.4,Performance drops under adversarial perturbations and unseen LLM families
+emoji_authorship_analysis.pdf,Sociolinguistic statistical and classifier analysis of emoji usage,Instagram,emoji usage percentage,56.3,Platform-specific demographics and limited cross-platform generalization
+emoji_fingerprints_ai_agents.pdf,Emoji distribution and authorship fingerprinting across AI agents,AIDev,Macro-F1,0.62,Sparse emoji frequency in technical pull requests and template noise
+llm_code_detection_contrastive.pdf,Contrastive learning for LLM-generated code detection,HMCorp,Accuracy,0.992,Sensitivity to code refactoring and unseen programming languages

@@ -1,0 +1,11 @@
+paper,page,item,expected_value
+detectrl_benchmark.pdf,7,Binoculars Avg. AUROC (Table 4),86.95
+detectrl_benchmark.pdf,7,Binoculars Avg. F1 (Table 4),78.75
+detectrl_benchmark.pdf,7,DNA-GPT Avg. AUROC (Table 4),69.71
+emoji_fingerprints_ai_agents.pdf,4,Copilot Template-only % (Table 1),75.8
+emoji_fingerprints_ai_agents.pdf,4,All Authored PRs (Table 1),645499
+emoji_fingerprints_ai_agents.pdf,6,Emoji density PR-level H (Table 4),80363
+emoji_fingerprints_ai_agents.pdf,7,Random split Random forest Templates kept Macro-F1 (Table 6),0.851
+emoji_fingerprints_ai_agents.pdf,7,Repository-disjoint Random forest Templates kept Macro-F1 (Table 6),0.799
+llm_code_detection_contrastive.pdf,9,Python Removed Noisy Samples (Table 2),36088
+llm_code_detection_contrastive.pdf,10,ChatGPT Python Success responses (Table 4),288508

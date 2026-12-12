@@ -1,0 +1,21 @@
+# Secrets & environment
+.env
+
+# Local uploaded PDFs & vector store
+data/chroma/
+data/uploads/
+
+# Virtual environments
+.venv/
+venv/
+
+# Python artifacts
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/

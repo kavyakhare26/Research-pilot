@@ -1,0 +1,10 @@
+.env
+.venv
+venv
+__pycache__
+*.pyc
+frontend
+node_modules
+data/chroma
+data/uploads
+.git

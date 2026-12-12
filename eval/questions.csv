@@ -1,0 +1,6 @@
+question,expected_paper,expected_page
+What benchmark evaluates LLM-generated text detection under adversarial attacks and reports AUROC?,detectrl_benchmark.pdf,1
+Which paper analyzes emoji fingerprints across AI coding agents on the AIDev dataset?,emoji_fingerprints_ai_agents.pdf,1
+Which paper uses contrastive learning on the HMCorp dataset to detect LLM-generated code?,llm_code_detection_contrastive.pdf,1
+Which paper provides a review of AI-generated text detection methods and challenges?,ai_text_detection_review.pdf,1
+Which study analyzes gender or sociolinguistic emoji authorship patterns on Instagram?,emoji_authorship_analysis.pdf,1
