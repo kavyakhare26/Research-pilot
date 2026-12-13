@@ -21,6 +21,19 @@ def _normalize_db_url(raw_url: str) -> str:
     return raw_url
 
 
+_DEFAULT_CORS_ORIGINS = (
+    "https://research-pilot-zbd1.vercel.app",
+    "https://research-pilot.vercel.app",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
+    "http://localhost:5175",
+    "http://127.0.0.1:5175",
+)
+_DEFAULT_CORS_ORIGIN_REGEX = r"^https://research-pilot-[a-z0-9-]+\.vercel\.app$"
+
+
 class Settings(BaseModel):
     """Runtime settings for ResearchPilot backend."""
 
@@ -49,15 +62,9 @@ class Settings(BaseModel):
     MAX_IMAGES_PER_PAPER: int = max(1, int(os.getenv("MAX_IMAGES_PER_PAPER", "15")))
     SCANNED_PAGE_MIN_CHARS: int = max(0, int(os.getenv("SCANNED_PAGE_MIN_CHARS", "50")))
 
-    CORS_ORIGINS: str = os.getenv(
-        "CORS_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174,http://localhost:5175,http://127.0.0.1:5175",
-    )
-    # Allow Vercel/Netlify preview & production URLs plus localhost without using "*" with credentials
-    CORS_ORIGIN_REGEX: str = os.getenv(
-        "CORS_ORIGIN_REGEX",
-        r"^https://([a-zA-Z0-9-]+\.)*(vercel\.app|netlify\.app)$|^http://(localhost|127\.0\.0\.1)(:\d+)?$",
-    ).strip()
+    CORS_ORIGINS: str = os.getenv("CORS_ORIGINS", ",".join(_DEFAULT_CORS_ORIGINS))
+    # Allow legitimate Vercel preview deployments for ResearchPilot without using "*" with credentials
+    CORS_ORIGIN_REGEX: str = os.getenv("CORS_ORIGIN_REGEX", _DEFAULT_CORS_ORIGIN_REGEX).strip()
 
     @property
     def cors_origins_list(self) -> List[str]:
@@ -66,14 +73,7 @@ class Settings(BaseModel):
             cleaned = raw_origin.strip().rstrip("/")
             if cleaned and cleaned != "*" and cleaned not in origins:
                 origins.append(cleaned)
-        for default_origin in (
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "http://localhost:5174",
-            "http://127.0.0.1:5174",
-            "http://localhost:5175",
-            "http://127.0.0.1:5175",
-        ):
+        for default_origin in _DEFAULT_CORS_ORIGINS:
             if default_origin not in origins:
                 origins.append(default_origin)
         return origins

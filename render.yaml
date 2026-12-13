@@ -58,10 +58,10 @@ services:
         value: /tmp/uploads
 
       - key: CORS_ORIGINS
-        sync: false
+        value: https://research-pilot-zbd1.vercel.app,https://research-pilot.vercel.app
 
       - key: CORS_ORIGIN_REGEX
-        value: ^https://([a-zA-Z0-9-]+\.)*(vercel\.app|netlify\.app)$|^http://(localhost|127\.0\.0\.1)(:\d+)?$
+        value: ^https://research-pilot-[a-z0-9-]+\.vercel\.app$
 
 databases:
   - name: researchpilot-db
