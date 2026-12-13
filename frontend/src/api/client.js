@@ -3,8 +3,21 @@
  * Uses exact endpoint paths and response schemas defined in backend/main.py & backend/models.py.
  */
 
-const API_BASE_URL = (import.meta.env.VITE_API_URL || "http://localhost:8000").replace(/\/$/, "");
+const RAW_VITE_API_URL = String(import.meta.env.VITE_API_URL || "").trim().replace(/\/+$/, "");
+const IS_PROD = Boolean(import.meta.env.PROD);
+
+export const API_CONFIG_ERROR =
+  IS_PROD && !RAW_VITE_API_URL
+    ? "Frontend environment variable VITE_API_URL is not configured for production."
+    : "";
+
+export const API_BASE_URL = RAW_VITE_API_URL || (IS_PROD ? "" : "http://localhost:8000");
 const TOKEN_STORAGE_KEY = "rp_access_token";
+
+export function buildApiUrl(path) {
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  return `${API_BASE_URL}${normalizedPath}`;
+}
 
 export function getStoredToken() {
   return localStorage.getItem(TOKEN_STORAGE_KEY);
@@ -18,16 +31,104 @@ export function setStoredToken(token) {
   }
 }
 
-class ApiError extends Error {
-  constructor(message, status, detail) {
+export class ApiError extends Error {
+  constructor(message, status, detail, kind = "api") {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
+    this.kind = kind; // "config" | "offline" | "cors" | "network" | "server" | "rate_limit" | "auth" | "api"
   }
 }
 
+// Cached/deduplicated health probe state (10s TTL) to avoid repeated network spam
+let _healthCache = { checkedAt: 0, result: null };
+let _healthInFlight = null;
+
+export const healthApi = {
+  check: async ({ force = false } = {}) => {
+    if (API_CONFIG_ERROR) {
+      return { ok: false, status: 0, kind: "config", error: API_CONFIG_ERROR, data: null };
+    }
+    const now = Date.now();
+    if (!force && _healthCache.result && now - _healthCache.checkedAt < 10_000) {
+      return _healthCache.result;
+    }
+    if (!force && _healthInFlight) {
+      return _healthInFlight;
+    }
+
+    _healthInFlight = (async () => {
+      try {
+        const res = await fetch(buildApiUrl("/health"), { method: "GET" });
+        const data = (res.headers.get("content-type") || "").includes("application/json")
+          ? await res.json().catch(() => null)
+          : null;
+        const result = res.ok
+          ? { ok: true, status: res.status, kind: "ok", error: "", data }
+          : { ok: false, status: res.status, kind: "server", error: `Backend health check returned HTTP ${res.status}.`, data };
+        _healthCache = { checkedAt: Date.now(), result };
+        return result;
+      } catch {
+        const result = { ok: false, status: 0, kind: "network", error: `Cannot reach ${API_BASE_URL}/health`, data: null };
+        _healthCache = { checkedAt: Date.now(), result };
+        return result;
+      } finally {
+        _healthInFlight = null;
+      }
+    })();
+
+    return _healthInFlight;
+  },
+};
+
+async function diagnoseNetworkFailure(rawErr) {
+  if (API_CONFIG_ERROR) {
+    return new ApiError(API_CONFIG_ERROR, 0, null, "config");
+  }
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return new ApiError("You appear to be offline. Check your internet connection and try again.", 0, null, "offline");
+  }
+
+  // Probe /health with mode: "no-cors" to separate CORS blocks from an unreachable/sleeping backend
+  try {
+    await fetch(buildApiUrl("/health"), { method: "GET", mode: "no-cors" });
+    const origin = typeof window !== "undefined" ? window.location.origin : "this origin";
+    return new ApiError(
+      `CORS blocked request from ${origin} to ${API_BASE_URL}. Ensure the backend allows this origin in CORS_ORIGINS / CORS_ORIGIN_REGEX.`,
+      0,
+      null,
+      "cors"
+    );
+  } catch {
+    return new ApiError(
+      `Cannot reach backend API at ${API_BASE_URL} (${rawErr?.message || "network error"}). If deployed on Render Free, the instance may be waking up—wait ~30s and retry.`,
+      0,
+      null,
+      "network"
+    );
+  }
+}
+
+function buildHttpApiError(status, detail) {
+  const msg = typeof detail === "string" ? detail : JSON.stringify(detail);
+  if (status === 401) {
+    return new ApiError(msg || "Unauthorized. Please check your access token.", status, detail, "auth");
+  }
+  if (status === 429) {
+    return new ApiError(msg || "Rate limit exceeded. Please wait a moment and try again.", status, detail, "rate_limit");
+  }
+  if (status >= 500) {
+    return new ApiError(`Backend server error (HTTP ${status}): ${msg}`, status, detail, "server");
+  }
+  return new ApiError(msg || `Request failed with status ${status}`, status, detail, "api");
+}
+
 async function apiRequest(path, options = {}) {
+  if (API_CONFIG_ERROR) {
+    throw new ApiError(API_CONFIG_ERROR, 0, null, "config");
+  }
+
   const token = getStoredToken();
   const headers = {
     ...(options.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
@@ -40,16 +141,12 @@ async function apiRequest(path, options = {}) {
 
   let response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
+    response = await fetch(buildApiUrl(path), {
       ...options,
       headers,
     });
   } catch (networkErr) {
-    throw new ApiError(
-      `Cannot reach backend API at ${API_BASE_URL} (${networkErr?.message || "Failed to fetch"}). Ensure the FastAPI server is running and CORS allows this origin.`,
-      0,
-      null
-    );
+    throw await diagnoseNetworkFailure(networkErr);
   }
 
   if (response.status === 204) {
@@ -71,7 +168,7 @@ async function apiRequest(path, options = {}) {
       window.dispatchEvent(new Event("rp:unauthorized"));
     }
     const detail = data?.detail || `Request failed with status ${response.status}`;
-    throw new ApiError(typeof detail === "string" ? detail : JSON.stringify(detail), response.status, detail);
+    throw buildHttpApiError(response.status, detail);
   }
 
   return data;
@@ -145,11 +242,15 @@ export const papersApi = {
    */
   upload: (projectId, files, onProgress) =>
     new Promise((resolve, reject) => {
+      if (API_CONFIG_ERROR) {
+        reject(new ApiError(API_CONFIG_ERROR, 0, null, "config"));
+        return;
+      }
       const formData = new FormData();
       Array.from(files).forEach((file) => formData.append("files", file));
 
       const xhr = new XMLHttpRequest();
-      xhr.open("POST", `${API_BASE_URL}/api/projects/${projectId}/papers/upload`);
+      xhr.open("POST", buildApiUrl(`/api/projects/${projectId}/papers/upload`));
 
       const token = getStoredToken();
       if (token) {
@@ -179,12 +280,12 @@ export const papersApi = {
             window.dispatchEvent(new Event("rp:unauthorized"));
           }
           const detail = parsed?.detail || `Upload failed with status ${xhr.status}`;
-          reject(new ApiError(detail, xhr.status, detail));
+          reject(buildHttpApiError(xhr.status, detail));
         }
       };
 
-      xhr.onerror = () => {
-        reject(new ApiError("Network error while uploading PDFs", 0, null));
+      xhr.onerror = async () => {
+        reject(await diagnoseNetworkFailure(new Error("Upload network error")));
       };
 
       xhr.send(formData);
@@ -278,11 +379,19 @@ export const reviewApi = {
       method: "POST",
     }),
   exportMarkdown: async (projectId) => {
+    if (API_CONFIG_ERROR) {
+      throw new ApiError(API_CONFIG_ERROR, 0, null, "config");
+    }
     const token = getStoredToken();
     const headers = token ? { Authorization: `Bearer ${token}` } : {};
-    const res = await fetch(`${API_BASE_URL}/api/projects/${projectId}/literature-review/export`, { headers });
+    let res;
+    try {
+      res = await fetch(buildApiUrl(`/api/projects/${projectId}/literature-review/export`), { headers });
+    } catch (networkErr) {
+      throw await diagnoseNetworkFailure(networkErr);
+    }
     if (!res.ok) {
-      throw new ApiError("Failed to export Markdown", res.status, null);
+      throw buildHttpApiError(res.status, "Failed to export Markdown");
     }
     return res.text();
   },
@@ -302,7 +411,7 @@ export const evalApi = {
 // ============================================================================
 export function buildApiImageUrl(relativeUrl) {
   if (!relativeUrl) return "";
-  const full = relativeUrl.startsWith("http") ? relativeUrl : `${API_BASE_URL}${relativeUrl}`;
+  const full = relativeUrl.startsWith("http") ? relativeUrl : buildApiUrl(relativeUrl);
   const token = getStoredToken();
   if (!token) return full;
   const sep = full.includes("?") ? "&" : "?";

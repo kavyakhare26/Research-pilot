@@ -9,7 +9,7 @@ import { ErrorBanner, LoadingState } from "../components/StatusBlocks";
  * Page 2: Project Workspaces management (create, list, open, delete).
  */
 export default function ProjectsPage() {
-  const { user, protectedMode, logout } = useAuth();
+  const { user, protectedMode, backendError, retryConnection, logout } = useAuth();
   const navigate = useNavigate();
 
   const [projects, setProjects] = useState([]);
@@ -35,8 +35,13 @@ export default function ProjectsPage() {
   };
 
   useEffect(() => {
+    if (backendError) {
+      setError(backendError);
+      setLoading(false);
+      return;
+    }
     loadProjects();
-  }, []);
+  }, [backendError]);
 
   const handleCreate = async (e) => {
     e.preventDefault();
@@ -106,7 +111,20 @@ export default function ProjectsPage() {
       </header>
 
       <main className="max-w-6xl mx-auto px-6 py-8 space-y-8">
-        {error && <ErrorBanner message={error} onDismiss={() => setError("")} />}
+        {error && (
+          <div className="space-y-2">
+            <ErrorBanner message={error} onDismiss={() => setError("")} />
+            {backendError && (
+              <button
+                type="button"
+                onClick={retryConnection}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 transition"
+              >
+                Retry Backend Connection
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Create Workspace Card */}
         <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">

@@ -1,6 +1,7 @@
 """FastAPI entrypoint for ResearchPilot (Features 1-5 core)."""
 
 import hmac
+import logging
 import time
 import uuid
 from collections import defaultdict, deque
@@ -12,13 +13,13 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request,
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel
-from sqlalchemy import func
+from sqlalchemy import func, text
 from sqlalchemy.orm import Session, joinedload
 
 from backend.auth import create_access_token, get_current_user, get_image_user, hash_password, verify_password
 from backend.config import get_settings
 from backend.contradictions import ContradictionRunResponse, detect_project_contradictions, list_project_contradictions
-from backend.database import get_db, init_schema
+from backend.database import engine, get_db, init_schema
 from backend.eval.evaluator import EvalTemplatesResponse, EvaluationRunResponse, get_eval_templates, run_project_evaluation
 from backend.evidence import ProjectEvidenceResponse, compute_project_evidence_scores
 from backend.extract import extract_paper_structured
@@ -73,12 +74,21 @@ from backend.vision import (
 )
 
 settings = get_settings()
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings.ensure_directories()
-    init_schema()
+    # Retry schema init briefly on cold start, without blocking port binding if DB is still waking up
+    for attempt in range(1, 4):
+        try:
+            init_schema()
+            break
+        except Exception as exc:
+            logger.warning("Database schema init attempt %d/3 failed: %s", attempt, exc)
+            if attempt < 3:
+                time.sleep(1.5)
     yield
 
 
@@ -151,6 +161,7 @@ async def access_and_rate_limit_middleware(request: Request, call_next):
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins_list,
+    allow_origin_regex=settings.CORS_ORIGIN_REGEX or None,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -226,9 +237,16 @@ def _paper_to_summary(db: Session, paper: Paper) -> PaperSummaryResponse:
 @app.get("/health", tags=["Health"])
 @app.get("/api/health", tags=["Health"])
 def health_check():
+    db_status = "ok"
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception:
+        db_status = "unavailable"
     return {
         "status": "ok",
         "service": "ResearchPilot",
+        "database": db_status,
         "vision_enabled": settings.VISION_ENABLED,
         "access_protected": bool(settings.APP_ACCESS_TOKEN),
     }

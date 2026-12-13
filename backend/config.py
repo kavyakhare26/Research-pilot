@@ -53,10 +53,19 @@ class Settings(BaseModel):
         "CORS_ORIGINS",
         "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174,http://localhost:5175,http://127.0.0.1:5175",
     )
+    # Allow Vercel/Netlify preview & production URLs plus localhost without using "*" with credentials
+    CORS_ORIGIN_REGEX: str = os.getenv(
+        "CORS_ORIGIN_REGEX",
+        r"^https://([a-zA-Z0-9-]+\.)*(vercel\.app|netlify\.app)$|^http://(localhost|127\.0\.0\.1)(:\d+)?$",
+    ).strip()
 
     @property
     def cors_origins_list(self) -> List[str]:
-        origins = [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+        origins: List[str] = []
+        for raw_origin in self.CORS_ORIGINS.split(","):
+            cleaned = raw_origin.strip().rstrip("/")
+            if cleaned and cleaned != "*" and cleaned not in origins:
+                origins.append(cleaned)
         for default_origin in (
             "http://localhost:5173",
             "http://127.0.0.1:5173",
