@@ -39,6 +39,18 @@ services:
       - key: WEB_CONCURRENCY
         value: "1"
 
+      - key: MALLOC_ARENA_MAX
+        value: "2"
+
+      - key: MAX_PDF_SIZE_MB
+        value: "25"
+
+      - key: MAX_PDF_PAGES
+        value: "80"
+
+      - key: MAX_IMAGE_DIMENSION
+        value: "1280"
+
       - key: OMP_NUM_THREADS
         value: "1"
 

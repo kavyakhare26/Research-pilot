@@ -89,33 +89,47 @@ def answer_question(
             p.id: p.title
             for p in db.query(Paper.id, Paper.title).filter(Paper.project_id == project.id).all()
         }
-        project_chunks = db.query(Chunk).filter(Chunk.project_id == project.id).all()
+        # Project only needed columns (skip vision_json JSONB blobs) and stream in small batches
+        chunk_rows = (
+            db.query(
+                Chunk.chroma_id,
+                Chunk.paper_id,
+                Chunk.page_number,
+                Chunk.chunk_type,
+                Chunk.image_path,
+                Chunk.content,
+            )
+            .filter(Chunk.project_id == project.id)
+            .yield_per(100)
+        )
         scored_kw = []
-        for ch in project_chunks:
-            if ch.chroma_id in seen_ids:
+        for chroma_id, p_id, pg_num, c_type, img_path, content in chunk_rows:
+            if chroma_id in seen_ids:
                 continue
-            low = ch.content.lower()
+            low = (content or "").lower()
             hits = sum(1 for tok in q_tokens if tok in low)
             if hits >= min(2, len(q_tokens)):
                 # Prefer visual figure/table chunks when ties occur
-                scored_kw.append((hits, 1 if ch.chunk_type in {"figure", "table"} else 0, ch))
+                scored_kw.append(
+                    (hits, 1 if c_type in {"figure", "table"} else 0, chroma_id, p_id, pg_num, c_type, img_path, content)
+                )
         scored_kw.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        for _, _, ch in scored_kw[:2]:
-            ids.append(ch.chroma_id)
-            docs.append(ch.content)
+        for _, _, chroma_id, p_id, pg_num, c_type, img_path, content in scored_kw[:2]:
+            ids.append(chroma_id)
+            docs.append(content)
             metas.append(
                 {
-                    "project_id": ch.project_id,
-                    "paper_id": ch.paper_id,
-                    "paper_title": paper_titles.get(ch.paper_id, "Unknown Paper"),
-                    "page": ch.page_number,
-                    "page_number": ch.page_number,
-                    "type": ch.chunk_type,
-                    "image_path": ch.image_path,
+                    "project_id": project.id,
+                    "paper_id": p_id,
+                    "paper_title": paper_titles.get(p_id, "Unknown Paper"),
+                    "page": pg_num,
+                    "page_number": pg_num,
+                    "type": c_type,
+                    "image_path": img_path,
                 }
             )
             distances.append(None)
-            seen_ids.add(ch.chroma_id)
+            seen_ids.add(chroma_id)
 
     if not ids:
         return AskResponse(

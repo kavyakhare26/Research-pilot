@@ -42,27 +42,28 @@ def _build_page_annotated_text(db: Session, paper: Paper, max_chars: int = 85000
             pass
 
     chunks = (
-        db.query(Chunk)
+        db.query(Chunk.page_number, Chunk.chunk_type, Chunk.content)
         .filter(Chunk.paper_id == paper.id)
         .order_by(Chunk.page_number.asc(), Chunk.chunk_index.asc())
         .all()
     )
     if not by_page_text:
-        for ch in chunks:
-            if ch.chunk_type in {"text", "scanned_page"}:
-                by_page_text[ch.page_number].append(ch.content)
+        for pg_num, c_type, content in chunks:
+            if c_type in {"text", "scanned_page"}:
+                by_page_text[pg_num].append(content)
 
     # Append figure/table vision extractions per page so structured extraction captures chart & table numbers
     vision_by_page: dict[int, list[str]] = defaultdict(list)
-    for ch in chunks:
-        if ch.chunk_type in {"figure", "table"}:
-            label = "Table" if ch.chunk_type == "table" else "Figure"
-            vision_by_page[ch.page_number].append(f"[Page {ch.page_number} - {label} (Vision)]\n{ch.content}")
-        elif ch.chunk_type == "scanned_page" and not by_page_text.get(ch.page_number):
-            by_page_text[ch.page_number].append(ch.content)
+    for pg_num, c_type, content in chunks:
+        if c_type in {"figure", "table"}:
+            label = "Table" if c_type == "table" else "Figure"
+            vision_by_page[pg_num].append(f"[Page {pg_num} - {label} (Vision)]\n{content}")
+        elif c_type == "scanned_page" and not by_page_text.get(pg_num):
+            by_page_text[pg_num].append(content)
 
     all_pages = sorted(set(by_page_text.keys()) | set(vision_by_page.keys()))
     sections: list[str] = []
+    acc_chars = 0
     for pg in all_pages:
         parts: list[str] = []
         if by_page_text.get(pg):
@@ -70,7 +71,11 @@ def _build_page_annotated_text(db: Session, paper: Paper, max_chars: int = 85000
         if vision_by_page.get(pg):
             parts.extend(vision_by_page[pg])
         if parts:
-            sections.append("\n\n".join(parts))
+            block = "\n\n".join(parts)
+            sections.append(block)
+            acc_chars += len(block) + 2
+            if acc_chars >= max_chars:
+                break
 
     return "\n\n".join(sections)[:max_chars]
 

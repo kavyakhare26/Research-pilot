@@ -61,6 +61,10 @@ class Settings(BaseModel):
     VISION_ENABLED: bool = os.getenv("VISION_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
     MAX_IMAGES_PER_PAPER: int = max(1, int(os.getenv("MAX_IMAGES_PER_PAPER", "15")))
     SCANNED_PAGE_MIN_CHARS: int = max(0, int(os.getenv("SCANNED_PAGE_MIN_CHARS", "50")))
+    MAX_PDF_SIZE_MB: int = max(1, int(os.getenv("MAX_PDF_SIZE_MB", "25")))
+    MAX_PDF_PAGES: int = max(1, int(os.getenv("MAX_PDF_PAGES", "80")))
+    MAX_IMAGE_UPLOAD_MB: int = max(1, int(os.getenv("MAX_IMAGE_UPLOAD_MB", "10")))
+    MAX_IMAGE_DIMENSION: int = max(256, int(os.getenv("MAX_IMAGE_DIMENSION", "1280")))
 
     CORS_ORIGINS: str = os.getenv("CORS_ORIGINS", ",".join(_DEFAULT_CORS_ORIGINS))
     # Allow legitimate Vercel preview deployments for ResearchPilot without using "*" with credentials

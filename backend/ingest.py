@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from backend.config import get_settings
 from backend.llm import LLMConfigurationError, cached_analyze_image, cached_ocr_scanned_page
+from backend.memory import memory_trace, trim_memory
 from backend.models import Chunk, Paper, Project
 
 if TYPE_CHECKING:
@@ -31,9 +32,9 @@ MIN_IMAGE_WIDTH = 150
 MIN_IMAGE_HEIGHT = 120
 MIN_IMAGE_AREA = 25_000
 MAX_IMAGE_ASPECT_RATIO = 8.0
-PAGE_RENDER_DPI = 120
-EMBED_BATCH_SIZE = 16
-CHROMA_ADD_BATCH_SIZE = 32
+PAGE_RENDER_DPI = 110
+EMBED_BATCH_SIZE = 8
+CHROMA_ADD_BATCH_SIZE = 16
 
 _FIGURE_CAPTION_RE = re.compile(r"(?im)(?:^|\n)\s*(?:figure|fig\.?)\s+\d+\b")
 _TABLE_CAPTION_RE = re.compile(r"(?im)(?:^|\n)\s*table\s+\d+\b")
@@ -88,8 +89,22 @@ def get_embedding_model() -> "SentenceTransformer":
             from sentence_transformers import SentenceTransformer
 
             settings = get_settings()
-            _EMBEDDING_MODEL = SentenceTransformer(settings.EMBEDDING_MODEL, device="cpu")
+            try:
+                _EMBEDDING_MODEL = SentenceTransformer(
+                    settings.EMBEDDING_MODEL, device="cpu", local_files_only=True
+                )
+            except Exception:
+                _EMBEDDING_MODEL = SentenceTransformer(settings.EMBEDDING_MODEL, device="cpu")
     return _EMBEDDING_MODEL
+
+
+def release_embedding_model() -> None:
+    """Unload the cached embedding model and trim RAM (e.g. before loading a comparison eval model)."""
+    global _EMBEDDING_MODEL
+    with _MODEL_LOCK:
+        if _EMBEDDING_MODEL is not None:
+            _EMBEDDING_MODEL = None
+    trim_memory()
 
 
 @lru_cache(maxsize=1)
@@ -145,17 +160,65 @@ def _detect_page_visual_type(page_text: str) -> Optional[str]:
     return None
 
 
-def _save_pixmap_as_png(pix: Any, dest_path: Path) -> Tuple[int, int]:
-    """Convert any PyMuPDF Pixmap (including CMYK/Indexed) to RGB and save as PNG."""
+def _save_pixmap_as_png(pix: Any, dest_path: Path, max_dim: Optional[int] = None) -> Tuple[int, int]:
+    """Convert non-RGB PyMuPDF Pixmap to RGB, downscale above max_dim, and save PNG."""
     pymupdf = _get_pymupdf()
+    limit = max_dim or get_settings().MAX_IMAGE_DIMENSION
+    work_pix = pix
+    created_rgb = False
     if pix.n - pix.alpha > 3 or pix.colorspace is None:
-        rgb_pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
-        rgb_pix.save(str(dest_path))
-        dims = (rgb_pix.width, rgb_pix.height)
-        rgb_pix = None
-        return dims
-    pix.save(str(dest_path))
-    return pix.width, pix.height
+        work_pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+        created_rgb = True
+    while max(work_pix.width, work_pix.height) > limit:
+        work_pix.shrink(1)
+    work_pix.save(str(dest_path))
+    dims = (work_pix.width, work_pix.height)
+    if created_rgb:
+        work_pix = None
+    return dims
+
+
+def _render_page_bounded_pixmap(page: Any, max_dim: Optional[int] = None) -> Any:
+    """Render a PDF page to an RGB Pixmap clamped to max_dim pixels and PAGE_RENDER_DPI."""
+    pymupdf = _get_pymupdf()
+    limit = max_dim or get_settings().MAX_IMAGE_DIMENSION
+    rect = page.rect
+    max_pts = max(float(rect.width), float(rect.height), 1.0)
+    scale = min(PAGE_RENDER_DPI / 72.0, limit / max_pts)
+    scale = max(scale, 0.5)
+    return page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+
+
+def compress_image_bytes(
+    image_bytes: bytes,
+    mime_type: str = "image/png",
+    max_dim: Optional[int] = None,
+) -> Tuple[bytes, str]:
+    """Downscale oversized images and compress large payloads to JPEG before Vision API calls."""
+    if not image_bytes:
+        return image_bytes, mime_type
+    limit = max_dim or get_settings().MAX_IMAGE_DIMENSION
+    if len(image_bytes) <= 450_000 and mime_type in {"image/jpeg", "image/webp"}:
+        return image_bytes, mime_type
+    try:
+        pymupdf = _get_pymupdf()
+        pix = pymupdf.Pixmap(image_bytes)
+        if pix.n - pix.alpha > 3 or pix.colorspace is None or pix.alpha:
+            rgb_pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+            pix = None
+            pix = rgb_pix
+        while max(pix.width, pix.height) > limit:
+            pix.shrink(1)
+        # Compact JPEG saves ~4x-8x memory/bandwidth for dense charts & page renders
+        if len(image_bytes) > 450_000 or max(pix.width, pix.height) >= 800:
+            out_bytes = pix.tobytes("jpeg", jpg_quality=85)
+            pix = None
+            return out_bytes, "image/jpeg"
+        out_bytes = pix.tobytes("png")
+        pix = None
+        return out_bytes, "image/png"
+    except Exception:
+        return image_bytes, mime_type
 
 
 def extract_images_from_pdf(
@@ -171,76 +234,90 @@ def extract_images_from_pdf(
 
     extracted: List[ExtractedImage] = []
     seen_hashes: set[str] = set()
+    page_renders_count = 0
+    embedded_cap = max(settings.MAX_IMAGES_PER_PAPER * 2, 20)
 
     doc = pymupdf.open(str(pdf_path))
     try:
-        for idx in range(len(doc)):
+        max_pages = min(len(doc), settings.MAX_PDF_PAGES)
+        for idx in range(max_pages):
+            if page_renders_count >= settings.MAX_IMAGES_PER_PAPER and len(extracted) >= embedded_cap:
+                break
             page = doc[idx]
             page_number = idx + 1
             page_text = page.get_text("text") or ""
             visual_type = _detect_page_visual_type(page_text)
 
-            # 1. Extract non-tiny embedded raster images on this page
+            # 1. Extract non-tiny embedded raster images on this page (capped to avoid disk/RAM bloat)
             seen_xrefs: set[int] = set()
             page_embedded_count = 0
-            for img_info in page.get_images(full=True):
-                xref = img_info[0]
-                if xref in seen_xrefs:
-                    continue
-                seen_xrefs.add(xref)
+            if len(extracted) < embedded_cap:
+                for img_info in page.get_images(full=True):
+                    if len(extracted) >= embedded_cap:
+                        break
+                    xref = img_info[0]
+                    if xref in seen_xrefs:
+                        continue
+                    seen_xrefs.add(xref)
 
-                try:
-                    base_img = doc.extract_image(xref)
-                except Exception:
-                    continue
-                if not base_img or not base_img.get("image"):
-                    continue
+                    try:
+                        base_img = doc.extract_image(xref)
+                    except Exception:
+                        continue
+                    if not base_img or not base_img.get("image"):
+                        continue
 
-                width = int(base_img.get("width") or 0)
-                height = int(base_img.get("height") or 0)
-                if _is_tiny_or_decorative(width, height):
-                    continue
+                    width = int(base_img.get("width") or 0)
+                    height = int(base_img.get("height") or 0)
+                    if _is_tiny_or_decorative(width, height):
+                        base_img = None
+                        continue
 
-                raw_bytes = base_img["image"]
-                img_hash = hashlib.sha256(raw_bytes).hexdigest()
-                if img_hash in seen_hashes:
-                    continue
-                seen_hashes.add(img_hash)
+                    raw_bytes = base_img["image"]
+                    img_ext = base_img.get("ext", "png")
+                    base_img = None
+                    img_hash = hashlib.sha256(raw_bytes).hexdigest()
+                    if img_hash in seen_hashes:
+                        raw_bytes = None
+                        continue
+                    seen_hashes.add(img_hash)
 
-                page_embedded_count += 1
-                embed_filename = f"page_{page_number:03d}_embed_{page_embedded_count}.png"
-                embed_path = images_dir / embed_filename
+                    page_embedded_count += 1
+                    embed_filename = f"page_{page_number:03d}_embed_{page_embedded_count}.png"
+                    embed_path = images_dir / embed_filename
 
-                try:
-                    pix = pymupdf.Pixmap(raw_bytes)
-                    saved_w, saved_h = _save_pixmap_as_png(pix, embed_path)
-                    pix = None
-                except Exception:
-                    # Fallback if PyMuPDF cannot decode exotic image streams via Pixmap
-                    ext = base_img.get("ext", "png")
-                    embed_path = images_dir / f"page_{page_number:03d}_embed_{page_embedded_count}.{ext}"
-                    embed_path.write_bytes(raw_bytes)
-                    saved_w, saved_h = width, height
+                    try:
+                        pix = pymupdf.Pixmap(raw_bytes)
+                        raw_bytes = None
+                        saved_w, saved_h = _save_pixmap_as_png(pix, embed_path, max_dim=settings.MAX_IMAGE_DIMENSION)
+                        pix = None
+                    except Exception:
+                        embed_path = images_dir / f"page_{page_number:03d}_embed_{page_embedded_count}.{img_ext}"
+                        if raw_bytes is not None:
+                            embed_path.write_bytes(raw_bytes)
+                            raw_bytes = None
+                        saved_w, saved_h = width, height
 
-                extracted.append(
-                    ExtractedImage(
-                        page_number=page_number,
-                        image_type=visual_type or "figure",
-                        source_kind="embedded",
-                        image_path=embed_path,
-                        width=saved_w,
-                        height=saved_h,
+                    extracted.append(
+                        ExtractedImage(
+                            page_number=page_number,
+                            image_type=visual_type or "figure",
+                            source_kind="embedded",
+                            image_path=embed_path,
+                            width=saved_w,
+                            height=saved_h,
+                        )
                     )
-                )
 
-            # 2. Render full page to PNG when the page contains a figure/table caption or embedded visual
-            if visual_type is not None or page_embedded_count > 0:
+            # 2. Render full page to bounded PNG when the page contains a figure/table caption or embedded visual
+            if (visual_type is not None or page_embedded_count > 0) and page_renders_count < settings.MAX_IMAGES_PER_PAPER:
                 render_type = visual_type or "figure"
                 render_path = images_dir / f"page_{page_number:03d}_{render_type}.png"
-                page_pix = page.get_pixmap(dpi=PAGE_RENDER_DPI, alpha=False)
+                page_pix = _render_page_bounded_pixmap(page, max_dim=settings.MAX_IMAGE_DIMENSION)
                 saved_w, saved_h = page_pix.width, page_pix.height
                 page_pix.save(str(render_path))
                 page_pix = None
+                page_renders_count += 1
 
                 extracted.append(
                     ExtractedImage(
@@ -252,8 +329,13 @@ def extract_images_from_pdf(
                         height=saved_h,
                     )
                 )
+
+            page = None
+            if (idx + 1) % 5 == 0:
+                pymupdf.TOOLS.store_shrink(100)
     finally:
         doc.close()
+        pymupdf.TOOLS.store_shrink(100)
         gc.collect()
 
     return extracted
@@ -269,25 +351,36 @@ def _scan_pdf_pages(
     pdf_path: Path,
     fallback_filename: str,
     min_chars: int = 50,
+    enforce_page_limit: bool = False,
 ) -> Tuple[str, List[PageText], List[int], int]:
     """Scan PDF pages and separate text pages from nearly-empty (scanned) pages."""
     pymupdf = _get_pymupdf()
+    settings = get_settings()
     doc = pymupdf.open(str(pdf_path))
     try:
+        total_pages = len(doc)
+        if enforce_page_limit and total_pages > settings.MAX_PDF_PAGES:
+            raise ValueError(
+                f"PDF '{fallback_filename}' has {total_pages} pages, exceeding the {settings.MAX_PDF_PAGES}-page limit."
+            )
+
         meta_title = (doc.metadata or {}).get("title") or ""
         meta_title = _clean_text(meta_title)
 
         pages: List[PageText] = []
         scanned_pages: List[int] = []
-        total_pages = len(doc)
 
         for idx in range(total_pages):
-            raw_text = doc[idx].get_text("text") or ""
+            page = doc[idx]
+            raw_text = page.get_text("text") or ""
+            page = None
             cleaned = _clean_text(raw_text)
             if len(cleaned) >= min_chars:
                 pages.append(PageText(page_number=idx + 1, text=cleaned))
             else:
                 scanned_pages.append(idx + 1)
+            if (idx + 1) % 10 == 0:
+                pymupdf.TOOLS.store_shrink(100)
 
         title = meta_title
         if not title or title.lower() in {"untitled", "document"} or len(title) < 4:
@@ -301,6 +394,7 @@ def _scan_pdf_pages(
         return title[:500], pages, scanned_pages, total_pages
     finally:
         doc.close()
+        pymupdf.TOOLS.store_shrink(100)
 
 
 def _format_vision_chunk_content(
@@ -346,7 +440,7 @@ def _render_scanned_pages(
     paper_id: int,
     page_numbers: List[int],
 ) -> List[Tuple[int, Path]]:
-    """Render scanned/low-text PDF pages to PNG under data/uploads/<paper_id>/images/."""
+    """Render scanned/low-text PDF pages to bounded PNG under data/uploads/<paper_id>/images/."""
     pymupdf = _get_pymupdf()
     settings = get_settings()
     images_dir = Path(settings.UPLOAD_DIR) / str(paper_id) / "images"
@@ -358,12 +452,16 @@ def _render_scanned_pages(
         for pg in page_numbers:
             if 1 <= pg <= len(doc):
                 out_path = images_dir / f"page_{pg:03d}_scanned.png"
-                pix = doc[pg - 1].get_pixmap(dpi=PAGE_RENDER_DPI, alpha=False)
+                page = doc[pg - 1]
+                pix = _render_page_bounded_pixmap(page, max_dim=settings.MAX_IMAGE_DIMENSION)
                 pix.save(str(out_path))
                 pix = None
+                page = None
                 rendered.append((pg, out_path))
     finally:
         doc.close()
+        pymupdf.TOOLS.store_shrink(100)
+        gc.collect()
     return rendered
 
 
@@ -486,21 +584,18 @@ def chunk_pages(
     return chunks
 
 
-def ingest_pdf_file(
+def ingest_pdf_from_path(
     db: Session,
     project: Project,
     filename: str,
-    file_bytes: bytes,
+    saved_path: Path,
     chunk_size_tokens: Optional[int] = None,
     overlap_tokens: Optional[int] = None,
 ) -> Tuple[Paper, int]:
-    """Save a PDF, extract text + scanned OCR + figure/table vision, embed, and store in Chroma + PostgreSQL."""
+    """Ingest a PDF already saved on disk (streaming-friendly): text + OCR + vision, then batched embeddings."""
     settings = get_settings()
     c_size = chunk_size_tokens or settings.CHUNK_SIZE_TOKENS
     c_overlap = overlap_tokens if overlap_tokens is not None else settings.CHUNK_OVERLAP_TOKENS
-
-    project_upload_dir = Path(settings.UPLOAD_DIR) / f"project_{project.id}"
-    project_upload_dir.mkdir(parents=True, exist_ok=True)
     safe_name = Path(filename).name or "paper.pdf"
 
     # Prevent duplicate papers/chunks/vectors when re-ingesting the same filename into a workspace
@@ -510,242 +605,294 @@ def ingest_pdf_file(
         .first()
     )
     if existing_paper is not None:
-        delete_paper_artifacts(project, existing_paper)
+        delete_paper_artifacts(project, existing_paper, db=db)
         db.delete(existing_paper)
         db.flush()
 
-    unique_name = f"{uuid.uuid4().hex[:10]}_{safe_name}"
-    saved_path = project_upload_dir / unique_name
-    saved_path.write_bytes(file_bytes)
-
-    try:
-        title, text_pages, scanned_pages, total_pages = _scan_pdf_pages(
-            saved_path, safe_name, min_chars=settings.SCANNED_PAGE_MIN_CHARS
-        )
-    except Exception as exc:
-        saved_path.unlink(missing_ok=True)
-        raise ValueError(f"Failed to parse PDF '{safe_name}': {exc}") from exc
-
-    paper = Paper(
-        project_id=project.id,
-        title=title,
-        filename=safe_name,
-        file_path=str(saved_path),
-        page_count=max(total_pages, 1),
-        status="uploaded",
-        vision_status="disabled" if not settings.VISION_ENABLED else "queued",
-        scanned_pages_count=len(scanned_pages),
-    )
-    db.add(paper)
-    db.flush()  # Assign paper.id
-
-    # Step 5: If any pages have almost no text and vision is enabled, render and OCR them with Gemini
-    scanned_image_by_page: Dict[int, Path] = {}
-    scanned_ocr_pages: List[PageText] = []
-    if scanned_pages and settings.VISION_ENABLED:
+    with memory_trace(f"ingest_pdf:{safe_name}"):
         try:
-            rendered_scans = _render_scanned_pages(saved_path, paper.id, scanned_pages[: settings.MAX_IMAGES_PER_PAPER])
-            for idx, (pg_num, scan_img_path) in enumerate(rendered_scans, start=1):
-                paper.vision_status = f"processing scanned page {idx}/{len(rendered_scans)}"
-                db.commit()
-                ocr_text, was_cached = cached_ocr_scanned_page(db, image_path=scan_img_path)
-                if ocr_text:
-                    scanned_ocr_pages.append(PageText(page_number=pg_num, text=ocr_text))
-                    scanned_image_by_page[pg_num] = scan_img_path
-                if not was_cached and idx < len(rendered_scans):
-                    time.sleep(0.4)
-        except LLMConfigurationError:
-            paper.vision_status = "vision skipped (API key missing)"
+            title, text_pages, scanned_pages, total_pages = _scan_pdf_pages(
+                saved_path,
+                safe_name,
+                min_chars=settings.SCANNED_PAGE_MIN_CHARS,
+                enforce_page_limit=True,
+            )
         except Exception as exc:
-            logger.warning("Scanned-page Vision OCR failed for %s: %s", safe_name, exc)
+            saved_path.unlink(missing_ok=True)
+            raise ValueError(f"Failed to parse PDF '{safe_name}': {exc}") from exc
 
-    all_pages = sorted(text_pages + scanned_ocr_pages, key=lambda p: p.page_number)
-    if not all_pages:
-        saved_path.unlink(missing_ok=True)
-        shutil.rmtree(Path(settings.UPLOAD_DIR) / str(paper.id), ignore_errors=True)
-        db.delete(paper)
-        db.commit()
-        raise ValueError(f"PDF '{safe_name}' has no readable text.")
+        paper = Paper(
+            project_id=project.id,
+            title=title,
+            filename=safe_name,
+            file_path=str(saved_path),
+            page_count=max(total_pages, 1),
+            status="uploaded",
+            vision_status="disabled" if not settings.VISION_ENABLED else "queued",
+            scanned_pages_count=len(scanned_pages),
+        )
+        db.add(paper)
+        db.flush()  # Assign paper.id
 
-    text_chunks = chunk_pages(all_pages, chunk_size_tokens=c_size, overlap_tokens=c_overlap)
-    if not text_chunks:
-        saved_path.unlink(missing_ok=True)
-        shutil.rmtree(Path(settings.UPLOAD_DIR) / str(paper.id), ignore_errors=True)
-        db.delete(paper)
-        db.commit()
-        raise ValueError(f"PDF '{safe_name}' produced zero text chunks.")
-
-    # Step 1: Extract embedded non-tiny images and render figure/table pages under data/uploads/<paper_id>/images/
-    extracted_images = extract_images_from_pdf(saved_path, paper.id)
-    paper.images_count = len(extracted_images)
-
-    model = get_embedding_model()
-    tokenizer = getattr(model, "tokenizer", None)
-
-    # Step 2 & 3: Analyze figure/table images with Gemini Vision (capped & sequential) and prepare vision chunks
-    vision_records: List[Dict[str, Any]] = []
-    if not settings.VISION_ENABLED:
-        paper.vision_status = "disabled"
-    elif extracted_images:
-        # Prioritize page_render images (which include full captions/axes) before embedded crops
-        selected_images = sorted(
-            extracted_images,
-            key=lambda img: (0 if img.source_kind == "page_render" else 1, img.page_number),
-        )[: settings.MAX_IMAGES_PER_PAPER]
-
-        total_imgs = len(selected_images)
-        try:
-            for idx, img in enumerate(selected_images, start=1):
-                paper.vision_status = f"processing images {idx}/{total_imgs}"
-                db.commit()
-                analysis, was_cached = cached_analyze_image(
-                    db,
-                    image_path=img.image_path,
-                    image_type=img.image_type,
+        # Phase 1: Render and OCR scanned/low-text pages before loading PyTorch/SentenceTransformer
+        scanned_image_by_page: Dict[int, Path] = {}
+        scanned_ocr_pages: List[PageText] = []
+        if scanned_pages and settings.VISION_ENABLED:
+            try:
+                rendered_scans = _render_scanned_pages(
+                    saved_path, paper.id, scanned_pages[: settings.MAX_IMAGES_PER_PAPER]
                 )
-                if not analysis.get("empty"):
-                    v_type = analysis.get("type") if analysis.get("type") in {"figure", "table"} else img.image_type
-                    content_text = _format_vision_chunk_content(paper.title, img.page_number, v_type, analysis)
-                    tok_count = max(1, len(_estimate_or_encode_tokens(content_text, tokenizer=tokenizer)))
-                    vision_records.append(
-                        {
-                            "page_number": img.page_number,
-                            "chunk_type": v_type,
-                            "image_path": str(img.image_path),
-                            "vision_json": analysis,
-                            "content": content_text,
-                            "token_count": tok_count,
-                        }
+                for idx, (pg_num, scan_img_path) in enumerate(rendered_scans, start=1):
+                    paper.vision_status = f"processing scanned page {idx}/{len(rendered_scans)}"
+                    db.commit()
+                    ocr_text, was_cached = cached_ocr_scanned_page(db, image_path=scan_img_path)
+                    if ocr_text:
+                        scanned_ocr_pages.append(PageText(page_number=pg_num, text=ocr_text))
+                        scanned_image_by_page[pg_num] = scan_img_path
+                    if not was_cached and idx < len(rendered_scans):
+                        time.sleep(0.4)
+            except LLMConfigurationError:
+                paper.vision_status = "vision skipped (API key missing)"
+            except Exception as exc:
+                logger.warning("Scanned-page Vision OCR failed for %s: %s", safe_name, exc)
+
+        all_pages = sorted(text_pages + scanned_ocr_pages, key=lambda p: p.page_number)
+        del text_pages, scanned_ocr_pages
+        if not all_pages:
+            saved_path.unlink(missing_ok=True)
+            shutil.rmtree(Path(settings.UPLOAD_DIR) / str(paper.id), ignore_errors=True)
+            db.delete(paper)
+            db.commit()
+            raise ValueError(f"PDF '{safe_name}' has no readable text.")
+
+        # Phase 2: Extract bounded images and run Gemini Vision BEFORE PyTorch embedding allocations
+        extracted_images = extract_images_from_pdf(saved_path, paper.id)
+        paper.images_count = len(extracted_images)
+
+        vision_records: List[Dict[str, Any]] = []
+        if not settings.VISION_ENABLED:
+            paper.vision_status = "disabled"
+        elif extracted_images:
+            selected_images = sorted(
+                extracted_images,
+                key=lambda img: (0 if img.source_kind == "page_render" else 1, img.page_number),
+            )[: settings.MAX_IMAGES_PER_PAPER]
+            del extracted_images
+
+            total_imgs = len(selected_images)
+            try:
+                for idx, img in enumerate(selected_images, start=1):
+                    paper.vision_status = f"processing images {idx}/{total_imgs}"
+                    db.commit()
+                    analysis, was_cached = cached_analyze_image(
+                        db,
+                        image_path=img.image_path,
+                        image_type=img.image_type,
                     )
-                if not was_cached and idx < total_imgs:
-                    time.sleep(0.4)
+                    if not analysis.get("empty"):
+                        v_type = analysis.get("type") if analysis.get("type") in {"figure", "table"} else img.image_type
+                        content_text = _format_vision_chunk_content(paper.title, img.page_number, v_type, analysis)
+                        vision_records.append(
+                            {
+                                "page_number": img.page_number,
+                                "chunk_type": v_type,
+                                "image_path": str(img.image_path),
+                                "vision_json": analysis,
+                                "content": content_text,
+                                "token_count": max(1, len(content_text.split())),
+                            }
+                        )
+                    if not was_cached and idx < total_imgs:
+                        time.sleep(0.4)
 
-            paper.vision_status = (
-                f"completed ({len(vision_records)}/{total_imgs} images)"
-                if vision_records
-                else "no readable text"
-            )
-        except LLMConfigurationError:
-            paper.vision_status = "vision skipped (API key missing)"
-        except Exception as exc:
-            logger.warning("Vision processing failed for %s: %s", safe_name, exc)
-            paper.vision_status = "vision failed"
-    elif scanned_ocr_pages:
-        paper.vision_status = f"completed ({len(scanned_ocr_pages)} scanned page(s))"
-    else:
-        paper.vision_status = "no images found"
+                paper.vision_status = (
+                    f"completed ({len(vision_records)}/{total_imgs} images)"
+                    if vision_records
+                    else "no readable text"
+                )
+            except LLMConfigurationError:
+                paper.vision_status = "vision skipped (API key missing)"
+            except Exception as exc:
+                logger.warning("Vision processing failed for %s: %s", safe_name, exc)
+                paper.vision_status = "vision failed"
+        elif scanned_ocr_pages if False else scanned_image_by_page:
+            paper.vision_status = f"completed ({len(scanned_image_by_page)} scanned page(s))"
+        else:
+            paper.vision_status = "no images found"
 
-    # Build combined Chroma + PostgreSQL rows for text (and scanned_page) chunks + figure/table vision chunks
-    text_contents = [c.content for c in text_chunks]
-    vision_contents = [v["content"] for v in vision_records]
-    all_contents = text_contents + vision_contents
-    embeddings = model.encode(
-        all_contents,
-        batch_size=EMBED_BATCH_SIZE,
-        normalize_embeddings=True,
-        show_progress_bar=False,
-    ).tolist()
+        trim_memory()
 
-    chroma_ids: List[str] = []
-    metadatas: List[Dict[str, Any]] = []
-    db_chunks: List[Chunk] = []
+        # Phase 3: Load embedding model, chunk pages, and stream embed + Chroma insertion in small batches
+        model = get_embedding_model()
+        tokenizer = getattr(model, "tokenizer", None)
 
-    for c in text_chunks:
-        scan_img = scanned_image_by_page.get(c.page_number)
-        c_type = "scanned_page" if scan_img is not None else "text"
-        cid = f"proj{project.id}_paper{paper.id}_chunk{c.chunk_index}"
-        chroma_ids.append(cid)
-        meta: Dict[str, Any] = {
-            "project_id": project.id,
-            "paper_id": paper.id,
-            "paper_title": paper.title,
-            "page": c.page_number,
-            "page_number": c.page_number,
-            "type": c_type,
-            "chunk_index": c.chunk_index,
-        }
-        if scan_img is not None:
-            meta["image_path"] = str(scan_img)
-        metadatas.append(meta)
-        db_chunks.append(
-            Chunk(
-                paper_id=paper.id,
-                project_id=project.id,
-                chunk_index=c.chunk_index,
-                page_number=c.page_number,
-                token_count=c.token_count,
-                content=c.content,
-                chroma_id=cid,
-                chunk_type=c_type,
-                image_path=str(scan_img) if scan_img is not None else None,
-            )
-        )
+        text_chunks = chunk_pages(all_pages, chunk_size_tokens=c_size, overlap_tokens=c_overlap)
+        del all_pages
+        if not text_chunks:
+            saved_path.unlink(missing_ok=True)
+            shutil.rmtree(Path(settings.UPLOAD_DIR) / str(paper.id), ignore_errors=True)
+            db.delete(paper)
+            db.commit()
+            raise ValueError(f"PDF '{safe_name}' produced zero text chunks.")
 
-    next_chunk_index = (max(c.chunk_index for c in text_chunks) + 1) if text_chunks else 0
-    for v_idx, v in enumerate(vision_records):
-        c_idx = next_chunk_index + v_idx
-        cid = f"proj{project.id}_paper{paper.id}_vision_{v_idx}"
-        chroma_ids.append(cid)
-        metadatas.append(
-            {
+        for v in vision_records:
+            v["token_count"] = max(1, len(_estimate_or_encode_tokens(v["content"], tokenizer=tokenizer)))
+
+        chroma_ids: List[str] = []
+        all_contents: List[str] = []
+        metadatas: List[Dict[str, Any]] = []
+        db_chunks: List[Chunk] = []
+
+        for c in text_chunks:
+            scan_img = scanned_image_by_page.get(c.page_number)
+            c_type = "scanned_page" if scan_img is not None else "text"
+            cid = f"proj{project.id}_paper{paper.id}_chunk{c.chunk_index}"
+            chroma_ids.append(cid)
+            all_contents.append(c.content)
+            meta: Dict[str, Any] = {
                 "project_id": project.id,
                 "paper_id": paper.id,
                 "paper_title": paper.title,
-                "page": v["page_number"],
-                "page_number": v["page_number"],
-                "type": v["chunk_type"],
-                "image_path": v["image_path"],
-                "chunk_index": c_idx,
+                "page": c.page_number,
+                "page_number": c.page_number,
+                "type": c_type,
+                "chunk_index": c.chunk_index,
             }
-        )
-        db_chunks.append(
-            Chunk(
-                paper_id=paper.id,
-                project_id=project.id,
-                chunk_index=c_idx,
-                page_number=v["page_number"],
-                token_count=v["token_count"],
-                content=v["content"],
-                chroma_id=cid,
-                chunk_type=v["chunk_type"],
-                image_path=v["image_path"],
-                vision_json=v["vision_json"],
+            if scan_img is not None:
+                meta["image_path"] = str(scan_img)
+            metadatas.append(meta)
+            db_chunks.append(
+                Chunk(
+                    paper_id=paper.id,
+                    project_id=project.id,
+                    chunk_index=c.chunk_index,
+                    page_number=c.page_number,
+                    token_count=c.token_count,
+                    content=c.content,
+                    chroma_id=cid,
+                    chunk_type=c_type,
+                    image_path=str(scan_img) if scan_img is not None else None,
+                )
             )
-        )
 
-    collection = get_project_collection(project.chroma_collection)
-    for start in range(0, len(chroma_ids), CHROMA_ADD_BATCH_SIZE):
-        end = start + CHROMA_ADD_BATCH_SIZE
-        collection.add(
-            ids=chroma_ids[start:end],
-            embeddings=embeddings[start:end],
-            documents=all_contents[start:end],
-            metadatas=metadatas[start:end],
-        )
-    del embeddings
-    gc.collect()
+        next_chunk_index = (max(c.chunk_index for c in text_chunks) + 1) if text_chunks else 0
+        del text_chunks
+        for v_idx, v in enumerate(vision_records):
+            c_idx = next_chunk_index + v_idx
+            cid = f"proj{project.id}_paper{paper.id}_vision_{v_idx}"
+            chroma_ids.append(cid)
+            all_contents.append(v["content"])
+            metadatas.append(
+                {
+                    "project_id": project.id,
+                    "paper_id": paper.id,
+                    "paper_title": paper.title,
+                    "page": v["page_number"],
+                    "page_number": v["page_number"],
+                    "type": v["chunk_type"],
+                    "image_path": v["image_path"],
+                    "chunk_index": c_idx,
+                }
+            )
+            db_chunks.append(
+                Chunk(
+                    paper_id=paper.id,
+                    project_id=project.id,
+                    chunk_index=c_idx,
+                    page_number=v["page_number"],
+                    token_count=v["token_count"],
+                    content=v["content"],
+                    chroma_id=cid,
+                    chunk_type=v["chunk_type"],
+                    image_path=v["image_path"],
+                    vision_json=v["vision_json"],
+                )
+            )
+        del vision_records
 
-    try:
-        db.add_all(db_chunks)
-        paper.status = "ingested"
-        db.commit()
-        db.refresh(paper)
-    except Exception:
+        # Stream embeddings and Chroma writes per small batch so full embedding matrix is never held in RAM
+        collection = get_project_collection(project.chroma_collection)
+        for start in range(0, len(chroma_ids), CHROMA_ADD_BATCH_SIZE):
+            end = start + CHROMA_ADD_BATCH_SIZE
+            batch_texts = all_contents[start:end]
+            batch_embeddings = model.encode(
+                batch_texts,
+                batch_size=EMBED_BATCH_SIZE,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            ).tolist()
+            collection.add(
+                ids=chroma_ids[start:end],
+                embeddings=batch_embeddings,
+                documents=batch_texts,
+                metadatas=metadatas[start:end],
+            )
+            del batch_embeddings
+        del all_contents, metadatas
+        trim_memory()
+
         try:
-            collection.delete(ids=chroma_ids)
+            db.add_all(db_chunks)
+            chunk_total = len(db_chunks)
+            paper.status = "ingested"
+            db.commit()
+            db.refresh(paper)
         except Exception:
-            pass
-        db.rollback()
-        saved_path.unlink(missing_ok=True)
-        shutil.rmtree(Path(settings.UPLOAD_DIR) / str(paper.id), ignore_errors=True)
-        raise
+            try:
+                collection.delete(ids=chroma_ids)
+            except Exception:
+                pass
+            db.rollback()
+            saved_path.unlink(missing_ok=True)
+            shutil.rmtree(Path(settings.UPLOAD_DIR) / str(paper.id), ignore_errors=True)
+            raise
 
-    return paper, len(db_chunks)
+        return paper, chunk_total
 
 
-def delete_paper_artifacts(project: Project, paper: Paper) -> None:
-    """Remove paper vectors from Chroma and delete the stored PDF file."""
-    chroma_ids = [c.chroma_id for c in paper.chunks]
+def ingest_pdf_file(
+    db: Session,
+    project: Project,
+    filename: str,
+    file_bytes: bytes,
+    chunk_size_tokens: Optional[int] = None,
+    overlap_tokens: Optional[int] = None,
+) -> Tuple[Paper, int]:
+    """Save PDF bytes to disk, release buffer, and run memory-bounded ingestion."""
+    settings = get_settings()
+    max_bytes = settings.MAX_PDF_SIZE_MB * 1024 * 1024
+    if len(file_bytes) > max_bytes:
+        raise ValueError(
+            f"PDF '{filename}' ({len(file_bytes) / (1024 * 1024):.1f} MB) exceeds the {settings.MAX_PDF_SIZE_MB} MB upload limit."
+        )
+
+    project_upload_dir = Path(settings.UPLOAD_DIR) / f"project_{project.id}"
+    project_upload_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(filename).name or "paper.pdf"
+    saved_path = project_upload_dir / f"{uuid.uuid4().hex[:10]}_{safe_name}"
+    saved_path.write_bytes(file_bytes)
+    del file_bytes
+
+    return ingest_pdf_from_path(
+        db=db,
+        project=project,
+        filename=safe_name,
+        saved_path=saved_path,
+        chunk_size_tokens=chunk_size_tokens,
+        overlap_tokens=overlap_tokens,
+    )
+
+
+def delete_paper_artifacts(project: Project, paper: Paper, db: Optional[Session] = None) -> None:
+    """Remove paper vectors from Chroma and delete the stored PDF file without hydrating full chunk blobs."""
+    if db is not None:
+        chroma_ids = [
+            row[0]
+            for row in db.query(Chunk.chroma_id).filter(Chunk.paper_id == paper.id).all()
+            if row[0]
+        ]
+    else:
+        chroma_ids = [c.chroma_id for c in paper.chunks]
     if chroma_ids:
         try:
             collection = get_project_collection(project.chroma_collection)

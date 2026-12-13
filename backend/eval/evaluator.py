@@ -11,8 +11,9 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session, joinedload
 
 from backend.config import ROOT_DIR, get_settings
-from backend.ingest import chunk_pages, extract_pdf_pages, get_embedding_model
-from backend.models import Paper
+from backend.ingest import chunk_pages, extract_pdf_pages, get_embedding_model, release_embedding_model
+from backend.memory import trim_memory
+from backend.models import Chunk, Paper
 
 DEFAULT_LABELS_PATH = ROOT_DIR / "eval" / "labels.csv"
 DEFAULT_QUESTIONS_PATH = ROOT_DIR / "eval" / "questions.csv"
@@ -97,10 +98,11 @@ class EvalTemplatesResponse(BaseModel):
 
 
 def _load_eval_model(model_name: str) -> Tuple[Any, bool]:
-    """Return (model, is_shared_singleton). Avoid keeping duplicate models cached in RAM."""
+    """Return (model, is_shared_singleton). Unload primary model first so two PyTorch models never coexist in RAM."""
     settings = get_settings()
     if model_name == settings.EMBEDDING_MODEL or model_name == "all-MiniLM-L6-v2":
         return get_embedding_model(), True
+    release_embedding_model()
     from sentence_transformers import SentenceTransformer
 
     return SentenceTransformer(model_name, device="cpu"), False
@@ -342,18 +344,26 @@ def evaluate_retrieval_configs(
             config_label = f"{c_size} tok | {model_name}"
             model = None
             is_shared = True
+            c_vecs = None
+            q_vecs = None
             try:
                 import numpy as np
 
                 model, is_shared = _load_eval_model(model_name)
-                c_vecs = np.asarray(model.encode(chunk_texts, batch_size=16, normalize_embeddings=True, show_progress_bar=False))
-                q_vecs = np.asarray(model.encode(q_texts, batch_size=16, normalize_embeddings=True, show_progress_bar=False))
+                c_vecs = np.asarray(
+                    model.encode(chunk_texts, batch_size=8, normalize_embeddings=True, show_progress_bar=False),
+                    dtype=np.float32,
+                )
+                q_vecs = np.asarray(
+                    model.encode(q_texts, batch_size=8, normalize_embeddings=True, show_progress_bar=False),
+                    dtype=np.float32,
+                )
             except Exception:
                 continue
             finally:
                 if model is not None and not is_shared:
                     del model
-                    gc.collect()
+                trim_memory()
 
             hit1 = hit3 = hit5 = page_hit5 = 0
             valid_q = 0
@@ -395,6 +405,9 @@ def evaluate_retrieval_configs(
                     )
                 )
 
+            del c_vecs, q_vecs
+            trim_memory()
+
             if valid_q > 0:
                 comparisons.append(
                     RetrievalComparisonItem(
@@ -409,14 +422,27 @@ def evaluate_retrieval_configs(
                     )
                 )
 
+    del paper_pages
+    trim_memory()
     return comparisons, details
 
 
 def evaluate_vision_accuracy(
+    db: Session,
+    project_id: int,
     papers: List[Paper],
     vision_rows: List[Dict[str, str]],
 ) -> Tuple[float, List[VisionEvalRow]]:
     """Verify whether hand-labeled figure/table values appear in vision chunks for the target paper & page."""
+    # Project only figure/table chunk contents so text chunks and vision_json blobs are not hydrated in RAM
+    vis_by_paper_page: Dict[Tuple[int, int], List[str]] = {}
+    for pid, pg, c_content in (
+        db.query(Chunk.paper_id, Chunk.page_number, Chunk.content)
+        .filter(Chunk.project_id == project_id, Chunk.chunk_type.in_(["figure", "table"]))
+        .all()
+    ):
+        vis_by_paper_page.setdefault((pid, pg), []).append(c_content)
+
     results: List[VisionEvalRow] = []
     correct = 0
 
@@ -444,12 +470,8 @@ def evaluate_vision_accuracy(
             )
             continue
 
-        page_vision_chunks = [
-            c
-            for c in (matched_paper.chunks or [])
-            if c.page_number == page_num and c.chunk_type in {"figure", "table"}
-        ]
-        if not page_vision_chunks:
+        page_vision_texts = vis_by_paper_page.get((matched_paper.id, page_num), [])
+        if not page_vision_texts:
             results.append(
                 VisionEvalRow(
                     paper=paper_label,
@@ -463,7 +485,7 @@ def evaluate_vision_accuracy(
             )
             continue
 
-        combined_text = "\n".join(c.content for c in page_vision_chunks)
+        combined_text = "\n".join(page_vision_texts)
         norm_combined = combined_text.replace(",", "").lower()
         norm_expected = expected_val.replace(",", "").rstrip("%").strip().lower()
 
@@ -489,7 +511,7 @@ def evaluate_vision_accuracy(
                 expected_value=expected_val,
                 matched=is_hit,
                 matched_paper_title=matched_paper.title,
-                vision_chunks_on_page=len(page_vision_chunks),
+                vision_chunks_on_page=len(page_vision_texts),
                 found_snippet=combined_text[:180].replace("\n", " "),
             )
         )
@@ -513,7 +535,6 @@ def run_project_evaluation(
             joinedload(Paper.metrics),
             joinedload(Paper.claims),
             joinedload(Paper.limitations),
-            joinedload(Paper.chunks),
         )
         .filter(Paper.project_id == project_id)
         .order_by(Paper.id.asc())
@@ -529,7 +550,7 @@ def run_project_evaluation(
 
     field_items, paper_rows, overall_acc = evaluate_extraction_accuracy(papers, labels_rows)
     retrieval_items, question_details = evaluate_retrieval_configs(papers, questions_rows)
-    vision_acc, vision_results = evaluate_vision_accuracy(papers, vision_rows)
+    vision_acc, vision_results = evaluate_vision_accuracy(db, project_id, papers, vision_rows)
 
     return EvaluationRunResponse(
         project_id=project_id,

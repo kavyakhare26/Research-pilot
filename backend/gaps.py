@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from backend.ingest import get_embedding_model
 from backend.llm import cached_generate_json
+from backend.memory import trim_memory
 from backend.models import Chunk, Gap, Limitation, Paper
 
 GAP_SYSTEM_INSTRUCTION = (
@@ -143,7 +144,7 @@ def detect_project_gaps(
 
     texts = [lim.limitation_text for lim, _ in lims_with_papers]
     model = get_embedding_model()
-    embeddings = model.encode(texts, batch_size=16, normalize_embeddings=True, show_progress_bar=False)
+    embeddings = model.encode(texts, batch_size=8, normalize_embeddings=True, show_progress_bar=False)
 
     n_items = len(texts)
     if n_items < 2:
@@ -154,7 +155,9 @@ def detect_project_gaps(
 
         n_clusters = min(max_clusters, max(2, n_items // 2), n_items)
         km = KMeans(n_clusters=n_clusters, random_state=42, n_init="auto")
-        labels = km.fit_predict(np.asarray(embeddings)).tolist()
+        labels = km.fit_predict(np.asarray(embeddings, dtype=np.float32)).tolist()
+    del embeddings, texts
+    trim_memory()
 
     clusters: Dict[int, List[Tuple[Limitation, Paper]]] = defaultdict(list)
     for (lim, paper), cluster_idx in zip(lims_with_papers, labels):

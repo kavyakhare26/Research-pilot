@@ -23,6 +23,7 @@ RUN mkdir -p /app/data/chroma /app/data/uploads /tmp/chroma /tmp/uploads
 ENV PYTHONUNBUFFERED=1 \
     PORT=10000 \
     WEB_CONCURRENCY=1 \
+    MALLOC_ARENA_MAX=2 \
     OMP_NUM_THREADS=1 \
     MKL_NUM_THREADS=1 \
     OPENBLAS_NUM_THREADS=1 \
@@ -32,7 +33,10 @@ ENV PYTHONUNBUFFERED=1 \
     CHROMA_PERSIST_DIR=/app/data/chroma \
     UPLOAD_DIR=/app/data/uploads \
     VISION_ENABLED=true \
-    MAX_IMAGES_PER_PAPER=15
+    MAX_IMAGES_PER_PAPER=15 \
+    MAX_PDF_SIZE_MB=25 \
+    MAX_PDF_PAGES=80 \
+    MAX_IMAGE_DIMENSION=1280
 
 EXPOSE 10000
 

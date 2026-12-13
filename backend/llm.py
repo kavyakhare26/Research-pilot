@@ -409,7 +409,12 @@ def cached_analyze_image(
 
     client = _get_genai_client()
     mime_type = _guess_image_mime_type(img_file)
-    image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+    from backend.ingest import compress_image_bytes
+
+    send_bytes, send_mime = compress_image_bytes(image_bytes, mime_type=mime_type, max_dim=settings.MAX_IMAGE_DIMENSION)
+    del image_bytes
+    image_part = types.Part.from_bytes(data=send_bytes, mime_type=send_mime)
+    del send_bytes
     config = types.GenerateContentConfig(
         temperature=temperature,
         response_mime_type="application/json",
@@ -591,7 +596,16 @@ def cached_ask_image(
         return existing.response_text, True
 
     client = _get_genai_client()
-    image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type or "image/png")
+    from backend.ingest import compress_image_bytes
+
+    send_bytes, send_mime = compress_image_bytes(
+        image_bytes,
+        mime_type=mime_type or "image/png",
+        max_dim=settings.MAX_IMAGE_DIMENSION,
+    )
+    del image_bytes
+    image_part = types.Part.from_bytes(data=send_bytes, mime_type=send_mime)
+    del send_bytes
     config = types.GenerateContentConfig(
         temperature=temperature,
         response_mime_type="text/plain",

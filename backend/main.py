@@ -25,8 +25,9 @@ from backend.evidence import ProjectEvidenceResponse, compute_project_evidence_s
 from backend.extract import extract_paper_structured
 from backend.gaps import GapDetectionResponse, detect_project_gaps, list_project_gaps
 from backend.graph import PaperGraphResponse, build_paper_graph
-from backend.ingest import delete_paper_artifacts, delete_project_vectors, ingest_pdf_file
+from backend.ingest import delete_paper_artifacts, delete_project_vectors, ingest_pdf_from_path
 from backend.llm import LLMConfigurationError, LLMValidationError, cached_understand_audio
+from backend.memory import get_memory_mb, heavy_operation_guard, memory_trace, trim_memory
 from backend.models import (
     AskRequest,
     AskResponse,
@@ -137,6 +138,11 @@ async def access_and_rate_limit_middleware(request: Request, call_next):
                 headers={"Retry-After": str(retry_after)},
             )
         bucket.append(now)
+        # Prevent _RATE_LIMIT_BUCKETS from retaining stale IP keys over long uptime
+        if len(_RATE_LIMIT_BUCKETS) > 1000:
+            stale_ips = [ip for ip, dq in list(_RATE_LIMIT_BUCKETS.items()) if not dq or now - dq[-1] > window]
+            for ip in stale_ips:
+                _RATE_LIMIT_BUCKETS.pop(ip, None)
 
     # 2. Optional shared access password/token gate (active only when APP_ACCESS_TOKEN is set)
     expected_token = settings.APP_ACCESS_TOKEN
@@ -190,17 +196,26 @@ def _get_owned_project(db: Session, project_id: int, user: User) -> Project:
     return project
 
 
-def _get_owned_paper(db: Session, project_id: int, paper_id: int, user: User) -> Paper:
+def _get_owned_paper(
+    db: Session,
+    project_id: int,
+    paper_id: int,
+    user: User,
+    *,
+    load_chunks: bool = True,
+) -> Paper:
     _get_owned_project(db, project_id, user)
+    options = [
+        joinedload(Paper.extraction),
+        joinedload(Paper.metrics),
+        joinedload(Paper.limitations),
+        joinedload(Paper.claims),
+    ]
+    if load_chunks:
+        options.append(joinedload(Paper.chunks))
     paper = (
         db.query(Paper)
-        .options(
-            joinedload(Paper.extraction),
-            joinedload(Paper.metrics),
-            joinedload(Paper.limitations),
-            joinedload(Paper.claims),
-            joinedload(Paper.chunks),
-        )
+        .options(*options)
         .filter(Paper.id == paper_id, Paper.project_id == project_id)
         .first()
     )
@@ -247,6 +262,7 @@ def health_check():
         "status": "ok",
         "service": "ResearchPilot",
         "database": db_status,
+        "memory_mb": get_memory_mb(),
         "vision_enabled": settings.VISION_ENABLED,
         "access_protected": bool(settings.APP_ACCESS_TOKEN),
     }
@@ -426,23 +442,60 @@ async def upload_papers(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No PDF files uploaded")
 
     results: List[PaperUploadItemResponse] = []
+    project_upload_dir = Path(settings.UPLOAD_DIR) / f"project_{project.id}"
+    project_upload_dir.mkdir(parents=True, exist_ok=True)
+    max_bytes = settings.MAX_PDF_SIZE_MB * 1024 * 1024
+
     for upload in files:
-        filename = upload.filename or "document.pdf"
+        filename = Path(upload.filename or "document.pdf").name or "document.pdf"
         if not filename.lower().endswith(".pdf"):
+            await upload.close()
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Unsupported file '{filename}'. Only PDF files are allowed.",
             )
-        file_bytes = await upload.read()
-        if not file_bytes:
+
+        saved_path = project_upload_dir / f"{uuid.uuid4().hex[:10]}_{filename}"
+        total_bytes = 0
+        try:
+            # Stream PDF to disk in 1 MiB chunks instead of holding entire file bytes in RAM
+            with saved_path.open("wb") as out_fh:
+                while True:
+                    chunk = await upload.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > max_bytes:
+                        raise HTTPException(
+                            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                            detail=f"PDF '{filename}' exceeds the {settings.MAX_PDF_SIZE_MB} MB upload limit.",
+                        )
+                    out_fh.write(chunk)
+        except HTTPException:
+            saved_path.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            saved_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Upload failed: {exc}") from exc
+        finally:
+            await upload.close()
+
+        if total_bytes == 0:
+            saved_path.unlink(missing_ok=True)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Uploaded file '{filename}' is empty.",
             )
+
         try:
-            paper, chunk_count = ingest_pdf_file(db, project, filename, file_bytes)
+            with heavy_operation_guard(f"upload_paper:proj_{project_id}"):
+                paper, chunk_count = ingest_pdf_from_path(db, project, filename, saved_path)
+        except TimeoutError as exc:
+            saved_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+            saved_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
         results.append(
             PaperUploadItemResponse(
@@ -498,10 +551,11 @@ def delete_paper(
     db: Session = Depends(get_db),
 ):
     project = _get_owned_project(db, project_id, current_user)
-    paper = _get_owned_paper(db, project_id, paper_id, current_user)
-    delete_paper_artifacts(project, paper)
+    paper = _get_owned_paper(db, project_id, paper_id, current_user, load_chunks=False)
+    delete_paper_artifacts(project, paper, db=db)
     db.delete(paper)
     db.commit()
+    trim_memory()
 
 
 # ============================================================================
@@ -517,7 +571,11 @@ def ask_project_papers(
     db: Session = Depends(get_db),
 ):
     project = _get_owned_project(db, project_id, current_user)
-    return answer_question(db, project, payload.question, top_k=payload.top_k)
+    try:
+        with heavy_operation_guard(f"ask:proj_{project_id}"):
+            return answer_question(db, project, payload.question, top_k=payload.top_k)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
 
 @app.post("/api/projects/{project_id}/speech/transcribe", tags=["RAG Q&A"])
@@ -528,11 +586,21 @@ async def transcribe_speech_query(
     db: Session = Depends(get_db),
 ):
     _get_owned_project(db, project_id, current_user)
-    audio_bytes = await audio.read()
+    max_bytes = settings.MAX_IMAGE_UPLOAD_MB * 1024 * 1024
+    try:
+        audio_bytes = await audio.read(max_bytes + 1)
+    finally:
+        await audio.close()
+    if len(audio_bytes) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Audio upload exceeds the {settings.MAX_IMAGE_UPLOAD_MB} MB limit.",
+        )
     if not audio_bytes:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Audio recording is empty.")
     try:
-        return cached_understand_audio(db, audio_bytes=audio_bytes, mime_type=audio.content_type or "audio/webm")
+        with memory_trace(f"speech_transcribe:proj_{project_id}"):
+            return cached_understand_audio(db, audio_bytes=audio_bytes, mime_type=audio.content_type or "audio/webm")
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except RuntimeError as exc:
@@ -548,16 +616,29 @@ async def ask_audio_question(
     db: Session = Depends(get_db),
 ):
     project = _get_owned_project(db, project_id, current_user)
-    audio_bytes = await audio.read()
+    max_bytes = settings.MAX_IMAGE_UPLOAD_MB * 1024 * 1024
+    try:
+        audio_bytes = await audio.read(max_bytes + 1)
+    finally:
+        await audio.close()
+    if len(audio_bytes) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Audio upload exceeds the {settings.MAX_IMAGE_UPLOAD_MB} MB limit.",
+        )
     if not audio_bytes:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Audio recording is empty.")
     try:
-        speech = cached_understand_audio(db, audio_bytes=audio_bytes, mime_type=audio.content_type or "audio/webm")
+        with heavy_operation_guard(f"ask_audio:proj_{project_id}"):
+            speech = cached_understand_audio(db, audio_bytes=audio_bytes, mime_type=audio.content_type or "audio/webm")
+            del audio_bytes
+            ask_res = answer_question(db, project, speech["understood_problem"] or speech["transcript"], top_k=top_k)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
-    ask_res = answer_question(db, project, speech["understood_problem"] or speech["transcript"], top_k=top_k)
     return {
         "transcript": speech["transcript"],
         "understood_problem": speech["understood_problem"],
@@ -583,8 +664,12 @@ def extract_single_paper(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    paper = _get_owned_paper(db, project_id, paper_id, current_user)
-    return extract_paper_structured(db, paper, force=force)
+    paper = _get_owned_paper(db, project_id, paper_id, current_user, load_chunks=False)
+    try:
+        with heavy_operation_guard(f"extract_paper:{paper_id}"):
+            return extract_paper_structured(db, paper, force=force)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
 
 @app.post(
@@ -606,7 +691,15 @@ def extract_all_papers(
         .order_by(Paper.id.asc())
         .all()
     )
-    return [extract_paper_structured(db, paper, force=force) for paper in papers]
+    try:
+        with heavy_operation_guard(f"extract_all:proj_{project_id}"):
+            out: List[PaperExtractionResponse] = []
+            for paper in papers:
+                out.append(extract_paper_structured(db, paper, force=force))
+                trim_memory()
+            return out
+    except TimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
 
 # ============================================================================
@@ -921,7 +1014,10 @@ def rerun_single_vision_item(
     """Re-run Gemini Vision on one extracted figure/table image and refresh its chunk."""
     project = _get_owned_project(db, project_id, current_user)
     try:
-        return rerun_vision_chunk(db, project, chunk_id)
+        with heavy_operation_guard(f"vision_rerun:chunk_{chunk_id}"):
+            return rerun_vision_chunk(db, project, chunk_id)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
@@ -963,11 +1059,25 @@ async def upload_custom_vision_image(
     project = _get_owned_project(db, project_id, current_user)
     filename = image.filename or "upload.png"
     if not any(filename.lower().endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp", ".gif")):
+        await image.close()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported image format. Use PNG, JPG, or WEBP.")
-    image_bytes = await image.read()
+    max_bytes = settings.MAX_IMAGE_UPLOAD_MB * 1024 * 1024
+    try:
+        image_bytes = await image.read(max_bytes + 1)
+    finally:
+        await image.close()
+    if len(image_bytes) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Image exceeds the {settings.MAX_IMAGE_UPLOAD_MB} MB upload limit.",
+        )
     if not image_bytes:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded image file is empty.")
-    return upload_workspace_vision_image(db, project, filename, image_bytes, question=question, title=title)
+    try:
+        with heavy_operation_guard(f"vision_upload:proj_{project_id}"):
+            return upload_workspace_vision_image(db, project, filename, image_bytes, question=question, title=title)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
 
 @app.post(
@@ -988,24 +1098,38 @@ async def ask_image_question(
     project = _get_owned_project(db, project_id, current_user)
     clean_q = (question or "").strip()
     if len(clean_q) < 2:
+        if image is not None:
+            await image.close()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please enter a question (at least 2 characters).")
 
     image_bytes = None
     mime_type = None
+    max_bytes = settings.MAX_IMAGE_UPLOAD_MB * 1024 * 1024
     if image is not None:
-        image_bytes = await image.read()
-        mime_type = image.content_type or "image/png"
+        try:
+            image_bytes = await image.read(max_bytes + 1)
+            mime_type = image.content_type or "image/png"
+        finally:
+            await image.close()
+        if len(image_bytes) > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Image exceeds the {settings.MAX_IMAGE_UPLOAD_MB} MB upload limit.",
+            )
 
     try:
-        return ask_about_image(
-            db,
-            project,
-            clean_q,
-            image_bytes=image_bytes,
-            mime_type=mime_type,
-            chunk_id=chunk_id,
-            upload_id=upload_id,
-        )
+        with heavy_operation_guard(f"vision_ask:proj_{project_id}"):
+            return ask_about_image(
+                db,
+                project,
+                clean_q,
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+                chunk_id=chunk_id,
+                upload_id=upload_id,
+            )
+    except TimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -1085,7 +1209,11 @@ def run_gap_detection(
     db: Session = Depends(get_db),
 ):
     _get_owned_project(db, project_id, current_user)
-    return detect_project_gaps(db, project_id, max_clusters=max_clusters)
+    try:
+        with heavy_operation_guard(f"gaps_detect:proj_{project_id}"):
+            return detect_project_gaps(db, project_id, max_clusters=max_clusters)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
 
 @app.get(
@@ -1250,10 +1378,14 @@ def execute_evaluation(
     db: Session = Depends(get_db),
 ):
     _get_owned_project(db, project_id, current_user)
-    return run_project_evaluation(
-        db,
-        project_id,
-        labels_csv_text=payload.labels_csv if payload else None,
-        questions_csv_text=payload.questions_csv if payload else None,
-        vision_labels_csv_text=payload.vision_labels_csv if payload else None,
-    )
+    try:
+        with heavy_operation_guard(f"eval_run:proj_{project_id}"):
+            return run_project_evaluation(
+                db,
+                project_id,
+                labels_csv_text=payload.labels_csv if payload else None,
+                questions_csv_text=payload.questions_csv if payload else None,
+                vision_labels_csv_text=payload.vision_labels_csv if payload else None,
+            )
+    except TimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
