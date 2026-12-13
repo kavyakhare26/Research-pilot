@@ -70,10 +70,10 @@ services:
         value: /tmp/uploads
 
       - key: CORS_ORIGINS
-        value: https://research-pilot-zbd1.vercel.app,https://research-pilot.vercel.app
+        value: https://research-pilot-zbd1.vercel.app,https://research-pilot-zbd1-git-main-kavya2611.vercel.app,https://research-pilot.vercel.app
 
       - key: CORS_ORIGIN_REGEX
-        value: ^https://research-pilot-[a-z0-9-]+\.vercel\.app$
+        value: ^https://research-pilot-[a-zA-Z0-9-]+\.vercel\.app$
 
 databases:
   - name: researchpilot-db

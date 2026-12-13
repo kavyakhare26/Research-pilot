@@ -62,6 +62,7 @@ class TestCorsAndHealth(unittest.TestCase):
     def test_options_preflight_projects_and_access_for_allowed_origins(self) -> None:
         allowed_origins = [
             "https://research-pilot-zbd1.vercel.app",
+            "https://research-pilot-zbd1-git-main-kavya2611.vercel.app",
             "https://research-pilot.vercel.app",
             "https://research-pilot-git-main-kavya.vercel.app",
             "http://localhost:5173",

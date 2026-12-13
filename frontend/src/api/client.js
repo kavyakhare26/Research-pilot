@@ -90,23 +90,43 @@ async function diagnoseNetworkFailure(rawErr) {
     return new ApiError("You appear to be offline. Check your internet connection and try again.", 0, null, "offline");
   }
 
-  // Probe /health with mode: "no-cors" to separate CORS blocks from an unreachable/sleeping backend
+  // Probe /health with mode: "cors" first so a Render cold-start 502 or request timeout
+  // is not falsely blamed on CORS when CORS itself is already succeeding.
   try {
-    await fetch(buildApiUrl("/health"), { method: "GET", mode: "no-cors" });
-    const origin = typeof window !== "undefined" ? window.location.origin : "this origin";
+    const corsProbe = await fetch(buildApiUrl("/health"), { method: "GET", mode: "cors" });
+    if (corsProbe.ok) {
+      return new ApiError(
+        `Request to ${API_BASE_URL} was interrupted (${rawErr?.message || "connection reset or backend timeout"}), although the server is reachable. Please retry.`,
+        0,
+        null,
+        "network"
+      );
+    }
     return new ApiError(
-      `CORS blocked request from ${origin} to ${API_BASE_URL}. Ensure the backend allows this origin in CORS_ORIGINS / CORS_ORIGIN_REGEX.`,
-      0,
+      `Backend returned HTTP ${corsProbe.status} while checking health. On Render Free, the service may be restarting or waking up—wait ~30s and retry.`,
+      corsProbe.status,
       null,
-      "cors"
+      "server"
     );
   } catch {
-    return new ApiError(
-      `Cannot reach backend API at ${API_BASE_URL} (${rawErr?.message || "network error"}). If deployed on Render Free, the instance may be waking up—wait ~30s and retry.`,
-      0,
-      null,
-      "network"
-    );
+    // Only fall back to no-cors when /health itself also failed in CORS mode
+    try {
+      await fetch(buildApiUrl("/health"), { method: "GET", mode: "no-cors" });
+      const origin = typeof window !== "undefined" ? window.location.origin : "this origin";
+      return new ApiError(
+        `Request from ${origin} to ${API_BASE_URL} was blocked by CORS or a sleeping/restarting Render edge proxy (502 without CORS headers). Wait ~30s and retry, or verify CORS_ORIGINS / CORS_ORIGIN_REGEX.`,
+        0,
+        null,
+        "cors"
+      );
+    } catch {
+      return new ApiError(
+        `Cannot reach backend API at ${API_BASE_URL} (${rawErr?.message || "network error"}). If deployed on Render Free, the instance may be waking up—wait ~30s and retry.`,
+        0,
+        null,
+        "network"
+      );
+    }
   }
 }
 

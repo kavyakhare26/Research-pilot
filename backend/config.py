@@ -23,6 +23,7 @@ def _normalize_db_url(raw_url: str) -> str:
 
 _DEFAULT_CORS_ORIGINS = (
     "https://research-pilot-zbd1.vercel.app",
+    "https://research-pilot-zbd1-git-main-kavya2611.vercel.app",
     "https://research-pilot.vercel.app",
     "http://localhost:5173",
     "http://127.0.0.1:5173",
@@ -31,7 +32,7 @@ _DEFAULT_CORS_ORIGINS = (
     "http://localhost:5175",
     "http://127.0.0.1:5175",
 )
-_DEFAULT_CORS_ORIGIN_REGEX = r"^https://research-pilot-[a-z0-9-]+\.vercel\.app$"
+_DEFAULT_CORS_ORIGIN_REGEX = r"^https://research-pilot-[a-zA-Z0-9-]+\.vercel\.app$"
 
 
 class Settings(BaseModel):
