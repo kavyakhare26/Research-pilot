@@ -325,102 +325,114 @@ def evaluate_retrieval_configs(
 
     comparisons: List[RetrievalComparisonItem] = []
     details: List[RetrievalQuestionDetail] = []
+    q_texts = [q["question"] for q in questions_rows if q.get("question")]
 
-    for c_size in chunk_sizes:
-        overlap = max(30, int(c_size * 0.15))
-        chunk_records: List[Tuple[Paper, int, str]] = []
-        for paper, pages in paper_pages:
-            chunks = chunk_pages(pages, chunk_size_tokens=c_size, overlap_tokens=overlap, use_model_tokenizer=False)
-            for ch in chunks:
-                chunk_records.append((paper, ch.page_number, ch.content))
+    # Outer loop by embedding_model so each model is loaded ONCE across all chunk sizes (avoids repeated reloads)
+    for model_name in embedding_models:
+        model = None
+        is_shared = True
+        try:
+            import numpy as np
 
-        if not chunk_records:
-            continue
+            model, is_shared = _load_eval_model(model_name)
+            q_vecs = np.asarray(
+                model.encode(q_texts, batch_size=8, normalize_embeddings=True, show_progress_bar=False),
+                dtype=np.float32,
+            )
 
-        chunk_texts = [rec[2] for rec in chunk_records]
-        q_texts = [q["question"] for q in questions_rows if q.get("question")]
+            for c_size in chunk_sizes:
+                config_label = f"{c_size} tok | {model_name}"
+                overlap = max(30, int(c_size * 0.15))
+                chunk_records: List[Tuple[Paper, int, str]] = []
+                for paper, pages in paper_pages:
+                    chunks = chunk_pages(pages, chunk_size_tokens=c_size, overlap_tokens=overlap, use_model_tokenizer=False)
+                    for ch in chunks:
+                        chunk_records.append((paper, ch.page_number, ch.content))
 
-        for model_name in embedding_models:
-            config_label = f"{c_size} tok | {model_name}"
-            model = None
-            is_shared = True
-            c_vecs = None
-            q_vecs = None
-            try:
-                import numpy as np
+                if not chunk_records:
+                    continue
 
-                model, is_shared = _load_eval_model(model_name)
-                c_vecs = np.asarray(
-                    model.encode(chunk_texts, batch_size=8, normalize_embeddings=True, show_progress_bar=False),
-                    dtype=np.float32,
-                )
-                q_vecs = np.asarray(
-                    model.encode(q_texts, batch_size=8, normalize_embeddings=True, show_progress_bar=False),
-                    dtype=np.float32,
-                )
-            except Exception:
-                continue
-            finally:
-                if model is not None and not is_shared:
-                    del model
+                # Encode in small slices of 32 texts so tokenizer/activations stay tiny on 512 MiB containers
+                chunk_texts = [rec[2] for rec in chunk_records]
+                vec_parts = []
+                for start in range(0, len(chunk_texts), 32):
+                    part = np.asarray(
+                        model.encode(
+                            chunk_texts[start : start + 32],
+                            batch_size=8,
+                            normalize_embeddings=True,
+                            show_progress_bar=False,
+                        ),
+                        dtype=np.float32,
+                    )
+                    vec_parts.append(part)
+                c_vecs = np.vstack(vec_parts) if vec_parts else np.empty((0, 0), dtype=np.float32)
+                del chunk_texts, vec_parts
+
+                hit1 = hit3 = hit5 = page_hit5 = 0
+                valid_q = 0
+
+                for q_row, q_vec in zip(questions_rows, q_vecs):
+                    exp_paper = q_row.get("expected_paper", "").strip().lower()
+                    exp_page = int(q_row.get("expected_page") or 1)
+                    if not exp_paper:
+                        continue
+                    valid_q += 1
+
+                    scores = np.dot(c_vecs, q_vec)
+                    top_indices = np.argsort(scores)[::-1][:5]
+                    ranked = [(chunk_records[idx][0], chunk_records[idx][1]) for idx in top_indices]
+
+                    def _paper_matches(p_obj: Paper) -> bool:
+                        return exp_paper in p_obj.filename.lower() or exp_paper in p_obj.title.lower()
+
+                    is_h1 = any(_paper_matches(p) for p, _ in ranked[:1])
+                    is_h3 = any(_paper_matches(p) for p, _ in ranked[:3])
+                    is_h5 = any(_paper_matches(p) for p, _ in ranked[:5])
+                    is_ph5 = any(_paper_matches(p) and pg == exp_page for p, pg in ranked[:5])
+
+                    hit1 += int(is_h1)
+                    hit3 += int(is_h3)
+                    hit5 += int(is_h5)
+                    page_hit5 += int(is_ph5)
+
+                    details.append(
+                        RetrievalQuestionDetail(
+                            question=q_row["question"],
+                            expected_paper=q_row["expected_paper"],
+                            expected_page=exp_page,
+                            config_label=config_label,
+                            top_paper=ranked[0][0].filename if ranked else None,
+                            top_page=ranked[0][1] if ranked else None,
+                            hit_paper_at_5=is_h5,
+                            hit_page_at_5=is_ph5,
+                        )
+                    )
+
+                del c_vecs, chunk_records
                 trim_memory()
 
-            hit1 = hit3 = hit5 = page_hit5 = 0
-            valid_q = 0
-
-            for q_row, q_vec in zip(questions_rows, q_vecs):
-                exp_paper = q_row.get("expected_paper", "").strip().lower()
-                exp_page = int(q_row.get("expected_page") or 1)
-                if not exp_paper:
-                    continue
-                valid_q += 1
-
-                scores = np.dot(c_vecs, q_vec)
-                top_indices = np.argsort(scores)[::-1][:5]
-                ranked = [(chunk_records[idx][0], chunk_records[idx][1]) for idx in top_indices]
-
-                def _paper_matches(p_obj: Paper) -> bool:
-                    return exp_paper in p_obj.filename.lower() or exp_paper in p_obj.title.lower()
-
-                is_h1 = any(_paper_matches(p) for p, _ in ranked[:1])
-                is_h3 = any(_paper_matches(p) for p, _ in ranked[:3])
-                is_h5 = any(_paper_matches(p) for p, _ in ranked[:5])
-                is_ph5 = any(_paper_matches(p) and pg == exp_page for p, pg in ranked[:5])
-
-                hit1 += int(is_h1)
-                hit3 += int(is_h3)
-                hit5 += int(is_h5)
-                page_hit5 += int(is_ph5)
-
-                details.append(
-                    RetrievalQuestionDetail(
-                        question=q_row["question"],
-                        expected_paper=q_row["expected_paper"],
-                        expected_page=exp_page,
-                        config_label=config_label,
-                        top_paper=ranked[0][0].filename if ranked else None,
-                        top_page=ranked[0][1] if ranked else None,
-                        hit_paper_at_5=is_h5,
-                        hit_page_at_5=is_ph5,
+                if valid_q > 0:
+                    comparisons.append(
+                        RetrievalComparisonItem(
+                            config_label=config_label,
+                            chunk_size=c_size,
+                            embedding_model=model_name,
+                            total_questions=valid_q,
+                            hit_at_1_pct=round((hit1 / valid_q) * 100.0, 1),
+                            hit_at_3_pct=round((hit3 / valid_q) * 100.0, 1),
+                            hit_at_5_pct=round((hit5 / valid_q) * 100.0, 1),
+                            page_hit_at_5_pct=round((page_hit5 / valid_q) * 100.0, 1),
+                        )
                     )
-                )
 
-            del c_vecs, q_vecs
+            del q_vecs
+        except Exception:
+            continue
+        finally:
+            if model is not None and not is_shared:
+                del model
             trim_memory()
-
-            if valid_q > 0:
-                comparisons.append(
-                    RetrievalComparisonItem(
-                        config_label=config_label,
-                        chunk_size=c_size,
-                        embedding_model=model_name,
-                        total_questions=valid_q,
-                        hit_at_1_pct=round((hit1 / valid_q) * 100.0, 1),
-                        hit_at_3_pct=round((hit3 / valid_q) * 100.0, 1),
-                        hit_at_5_pct=round((hit5 / valid_q) * 100.0, 1),
-                        page_hit_at_5_pct=round((page_hit5 / valid_q) * 100.0, 1),
-                    )
-                )
 
     del paper_pages
     trim_memory()

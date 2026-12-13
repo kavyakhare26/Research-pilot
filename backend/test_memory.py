@@ -151,7 +151,50 @@ class TestMemoryOptimizations(unittest.TestCase):
         self.assertEqual(r_ok.status_code, 201, r_ok.text)
         self.assertEqual(len(r_ok.json()), 1)
         self.assertGreaterEqual(r_ok.json()[0]["chunks_created"], 1)
+        proj_upload_dir = Path(self.settings.UPLOAD_DIR) / f"project_{proj_id}"
+        self.assertTrue(proj_upload_dir.exists())
+
+        # 6. Deleting the project cleans up uploaded PDFs and image folders from disk/tmpfs
+        r_del = self.client.delete(f"/api/projects/{proj_id}", headers=auth_headers)
+        self.assertEqual(r_del.status_code, 204, r_del.text)
+        self.assertFalse(proj_upload_dir.exists())
         release_embedding_model()
+
+    def test_genai_client_singleton_and_eval_single_load_per_model(self) -> None:
+        from unittest.mock import MagicMock
+        import numpy as np
+
+        from backend import llm
+        from backend.eval import evaluator
+        from backend.ingest import PageText
+        from backend.models import Paper
+
+        with patch.object(self.settings, "GEMINI_API_KEY", "test-key-123"):
+            with patch("backend.llm.genai.Client", side_effect=[MagicMock(), MagicMock()]) as mock_cls:
+                llm._GENAI_CLIENT = None
+                llm._GENAI_API_KEY = ""
+                c1 = llm._get_genai_client()
+                c2 = llm._get_genai_client()
+                self.assertIs(c1, c2)
+                self.assertEqual(mock_cls.call_count, 1)
+                llm._GENAI_CLIENT = None
+                llm._GENAI_API_KEY = ""
+
+        fake_paper = Paper(id=1, project_id=1, title="Test Paper", filename="test.pdf", file_path="missing.pdf")
+        fake_model = MagicMock()
+        fake_model.encode.side_effect = lambda texts, **kw: np.ones((len(texts), 4), dtype=np.float32)
+
+        with patch("backend.eval.evaluator.extract_pdf_pages", return_value=("Test Paper", [PageText(1, "word " * 80)])), \
+             patch("pathlib.Path.exists", return_value=True), \
+             patch("backend.eval.evaluator._load_eval_model", return_value=(fake_model, True)) as mock_load:
+            comps, _ = evaluator.evaluate_retrieval_configs(
+                [fake_paper],
+                [{"question": "What accuracy?", "expected_paper": "test", "expected_page": "1"}],
+                chunk_sizes=(300, 600),
+                embedding_models=("all-MiniLM-L6-v2", "paraphrase-MiniLM-L3-v2"),
+            )
+            self.assertEqual(mock_load.call_count, 2)
+            self.assertEqual(len(comps), 4)
 
 
 if __name__ == "__main__":

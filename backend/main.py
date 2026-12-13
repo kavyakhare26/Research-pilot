@@ -415,9 +415,10 @@ def delete_project(
     db: Session = Depends(get_db),
 ):
     project = _get_owned_project(db, project_id, current_user)
-    delete_project_vectors(project)
+    delete_project_vectors(project, db=db)
     db.delete(project)
     db.commit()
+    trim_memory()
 
 
 # ============================================================================

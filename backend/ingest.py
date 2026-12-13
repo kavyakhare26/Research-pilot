@@ -649,6 +649,9 @@ def ingest_pdf_from_path(
                     if ocr_text:
                         scanned_ocr_pages.append(PageText(page_number=pg_num, text=ocr_text))
                         scanned_image_by_page[pg_num] = scan_img_path
+                    else:
+                        # Remove temporary PNG for blank/unreadable scanned pages immediately
+                        scan_img_path.unlink(missing_ok=True)
                     if not was_cached and idx < len(rendered_scans):
                         time.sleep(0.4)
             except LLMConfigurationError:
@@ -672,12 +675,19 @@ def ingest_pdf_from_path(
         vision_records: List[Dict[str, Any]] = []
         if not settings.VISION_ENABLED:
             paper.vision_status = "disabled"
+            for img in extracted_images:
+                img.image_path.unlink(missing_ok=True)
+            del extracted_images
         elif extracted_images:
-            selected_images = sorted(
+            prioritized = sorted(
                 extracted_images,
                 key=lambda img: (0 if img.source_kind == "page_render" else 1, img.page_number),
-            )[: settings.MAX_IMAGES_PER_PAPER]
-            del extracted_images
+            )
+            selected_images = prioritized[: settings.MAX_IMAGES_PER_PAPER]
+            # Delete unreferenced extracted temporary PNGs beyond MAX_IMAGES_PER_PAPER immediately
+            for dropped in prioritized[settings.MAX_IMAGES_PER_PAPER :]:
+                dropped.image_path.unlink(missing_ok=True)
+            del extracted_images, prioritized
 
             total_imgs = len(selected_images)
             try:
@@ -702,6 +712,9 @@ def ingest_pdf_from_path(
                                 "token_count": max(1, len(content_text.split())),
                             }
                         )
+                    else:
+                        # Remove temporary PNG if Vision found no readable figure/table content
+                        img.image_path.unlink(missing_ok=True)
                     if not was_cached and idx < total_imgs:
                         time.sleep(0.4)
 
@@ -712,10 +725,16 @@ def ingest_pdf_from_path(
                 )
             except LLMConfigurationError:
                 paper.vision_status = "vision skipped (API key missing)"
+                for img in selected_images:
+                    if str(img.image_path) not in {v["image_path"] for v in vision_records}:
+                        img.image_path.unlink(missing_ok=True)
             except Exception as exc:
                 logger.warning("Vision processing failed for %s: %s", safe_name, exc)
                 paper.vision_status = "vision failed"
-        elif scanned_ocr_pages if False else scanned_image_by_page:
+                for img in selected_images:
+                    if str(img.image_path) not in {v["image_path"] for v in vision_records}:
+                        img.image_path.unlink(missing_ok=True)
+        elif scanned_image_by_page:
             paper.vision_status = f"completed ({len(scanned_image_by_page)} scanned page(s))"
         else:
             paper.vision_status = "no images found"
@@ -723,17 +742,20 @@ def ingest_pdf_from_path(
         trim_memory()
 
         # Phase 3: Load embedding model, chunk pages, and stream embed + Chroma insertion in small batches
-        model = get_embedding_model()
-        tokenizer = getattr(model, "tokenizer", None)
+        try:
+            model = get_embedding_model()
+            tokenizer = getattr(model, "tokenizer", None)
 
-        text_chunks = chunk_pages(all_pages, chunk_size_tokens=c_size, overlap_tokens=c_overlap)
-        del all_pages
-        if not text_chunks:
+            text_chunks = chunk_pages(all_pages, chunk_size_tokens=c_size, overlap_tokens=c_overlap)
+            del all_pages
+            if not text_chunks:
+                raise ValueError(f"PDF '{safe_name}' produced zero text chunks.")
+        except Exception:
             saved_path.unlink(missing_ok=True)
             shutil.rmtree(Path(settings.UPLOAD_DIR) / str(paper.id), ignore_errors=True)
             db.delete(paper)
             db.commit()
-            raise ValueError(f"PDF '{safe_name}' produced zero text chunks.")
+            raise
 
         for v in vision_records:
             v["token_count"] = max(1, len(_estimate_or_encode_tokens(v["content"], tokenizer=tokenizer)))
@@ -910,10 +932,22 @@ def delete_paper_artifacts(project: Project, paper: Paper, db: Optional[Session]
         pass
 
 
-def delete_project_vectors(project: Project) -> None:
-    """Delete a project's Chroma collection and uploaded files directory."""
+def delete_project_vectors(project: Project, db: Optional[Session] = None) -> None:
+    """Delete a project's Chroma collection and all uploaded PDFs/images from disk/tmpfs."""
     try:
         client = get_chroma_client()
         client.delete_collection(name=project.chroma_collection)
     except Exception:
         pass
+    settings = get_settings()
+    upload_root = Path(settings.UPLOAD_DIR)
+    if db is not None:
+        paper_rows = db.query(Paper.id, Paper.file_path).filter(Paper.project_id == project.id).all()
+        for pid, fpath in paper_rows:
+            if fpath:
+                try:
+                    Path(fpath).unlink(missing_ok=True)
+                except Exception:
+                    pass
+            shutil.rmtree(upload_root / str(pid), ignore_errors=True)
+    shutil.rmtree(upload_root / f"project_{project.id}", ignore_errors=True)

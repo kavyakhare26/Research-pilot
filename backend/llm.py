@@ -19,6 +19,10 @@ from backend.models import LLMCache
 logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
+_CLIENT_LOCK = __import__("threading").Lock()
+_GENAI_CLIENT: Optional[genai.Client] = None
+_GENAI_API_KEY: str = ""
+
 
 class LLMConfigurationError(RuntimeError):
     """Raised when GEMINI_API_KEY is missing or unconfigured."""
@@ -52,13 +56,21 @@ def _compute_cache_key(
 
 
 def _get_genai_client() -> genai.Client:
+    """Reuse a single GenAI client per API key to avoid leaking httpx connection pools and TLS buffers."""
+    global _GENAI_CLIENT, _GENAI_API_KEY
     settings = get_settings()
     api_key = (settings.GEMINI_API_KEY or "").strip()
     if not api_key or api_key == "your_gemini_api_key_here":
         raise LLMConfigurationError(
             "GEMINI_API_KEY is not configured. Add a valid key to your .env file."
         )
-    return genai.Client(api_key=api_key)
+    if _GENAI_CLIENT is not None and _GENAI_API_KEY == api_key:
+        return _GENAI_CLIENT
+    with _CLIENT_LOCK:
+        if _GENAI_CLIENT is None or _GENAI_API_KEY != api_key:
+            _GENAI_CLIENT = genai.Client(api_key=api_key)
+            _GENAI_API_KEY = api_key
+    return _GENAI_CLIENT
 
 
 def _strip_json_fences(raw_text: str) -> str:
