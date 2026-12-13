@@ -10,11 +10,20 @@ from backend.config import ROOT_DIR, get_settings
 
 settings = get_settings()
 
-engine = create_engine(
-    settings.DATABASE_URL,
-    pool_pre_ping=True,
-    future=True,
-)
+engine_kwargs = {
+    "pool_pre_ping": True,
+    "future": True,
+}
+if settings.DATABASE_URL.startswith("postgresql"):
+    engine_kwargs.update(
+        {
+            "pool_size": 2,
+            "max_overflow": 3,
+            "connect_args": {"connect_timeout": 10},
+        }
+    )
+
+engine = create_engine(settings.DATABASE_URL, **engine_kwargs)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, future=True)
 

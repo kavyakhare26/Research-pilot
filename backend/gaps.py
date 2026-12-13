@@ -4,9 +4,7 @@ import json
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
 
-import numpy as np
 from pydantic import BaseModel, Field
-from sklearn.cluster import KMeans
 from sqlalchemy.orm import Session
 
 from backend.ingest import get_embedding_model
@@ -145,15 +143,18 @@ def detect_project_gaps(
 
     texts = [lim.limitation_text for lim, _ in lims_with_papers]
     model = get_embedding_model()
-    embeddings = np.asarray(model.encode(texts, normalize_embeddings=True, show_progress_bar=False))
+    embeddings = model.encode(texts, batch_size=16, normalize_embeddings=True, show_progress_bar=False)
 
     n_items = len(texts)
     if n_items < 2:
         labels = [0] * n_items
     else:
+        import numpy as np
+        from sklearn.cluster import KMeans
+
         n_clusters = min(max_clusters, max(2, n_items // 2), n_items)
         km = KMeans(n_clusters=n_clusters, random_state=42, n_init="auto")
-        labels = km.fit_predict(embeddings).tolist()
+        labels = km.fit_predict(np.asarray(embeddings)).tolist()
 
     clusters: Dict[int, List[Tuple[Limitation, Paper]]] = defaultdict(list)
     for (lim, paper), cluster_idx in zip(lims_with_papers, labels):

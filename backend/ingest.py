@@ -1,25 +1,28 @@
 """PDF parsing (PyMuPDF), token-aware chunking, SentenceTransformer embeddings, and Chroma storage."""
 
+import gc
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
+import threading
 import time
 import uuid
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-import chromadb
-import pymupdf
-from sentence_transformers import SentenceTransformer
 from sqlalchemy.orm import Session
 
 from backend.config import get_settings
 from backend.llm import LLMConfigurationError, cached_analyze_image, cached_ocr_scanned_page
 from backend.models import Chunk, Paper, Project
+
+if TYPE_CHECKING:
+    from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +31,9 @@ MIN_IMAGE_WIDTH = 150
 MIN_IMAGE_HEIGHT = 120
 MIN_IMAGE_AREA = 25_000
 MAX_IMAGE_ASPECT_RATIO = 8.0
-PAGE_RENDER_DPI = 150
+PAGE_RENDER_DPI = 120
+EMBED_BATCH_SIZE = 16
+CHROMA_ADD_BATCH_SIZE = 32
 
 _FIGURE_CAPTION_RE = re.compile(r"(?im)(?:^|\n)\s*(?:figure|fig\.?)\s+\d+\b")
 _TABLE_CAPTION_RE = re.compile(r"(?im)(?:^|\n)\s*table\s+\d+\b")
@@ -60,18 +65,44 @@ class TextChunk:
     content: str
 
 
-@lru_cache(maxsize=1)
-def get_embedding_model() -> SentenceTransformer:
-    """Load and cache the SentenceTransformer embedding model (all-MiniLM-L6-v2)."""
-    settings = get_settings()
-    return SentenceTransformer(settings.EMBEDDING_MODEL)
+_MODEL_LOCK = threading.Lock()
+_EMBEDDING_MODEL: Optional["SentenceTransformer"] = None
+
+
+def _get_pymupdf():
+    """Import PyMuPDF lazily so startup does not load PDF C++ libraries until needed."""
+    import pymupdf
+
+    return pymupdf
+
+
+def get_embedding_model() -> "SentenceTransformer":
+    """Lazily load and cache a single CPU SentenceTransformer instance (avoids OOM at startup)."""
+    global _EMBEDDING_MODEL
+    if _EMBEDDING_MODEL is not None:
+        return _EMBEDDING_MODEL
+
+    with _MODEL_LOCK:
+        if _EMBEDDING_MODEL is None:
+            os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+            from sentence_transformers import SentenceTransformer
+
+            settings = get_settings()
+            _EMBEDDING_MODEL = SentenceTransformer(settings.EMBEDDING_MODEL, device="cpu")
+    return _EMBEDDING_MODEL
 
 
 @lru_cache(maxsize=1)
-def get_chroma_client() -> chromadb.PersistentClient:
-    """Return a singleton persistent ChromaDB client."""
+def get_chroma_client():
+    """Lazily initialize a singleton persistent ChromaDB client with telemetry disabled."""
+    import chromadb
+    from chromadb.config import Settings as ChromaSettings
+
     settings = get_settings()
-    return chromadb.PersistentClient(path=settings.CHROMA_PERSIST_DIR)
+    return chromadb.PersistentClient(
+        path=settings.CHROMA_PERSIST_DIR,
+        settings=ChromaSettings(anonymized_telemetry=False),
+    )
 
 
 def get_project_collection(collection_name: str):
@@ -114,8 +145,9 @@ def _detect_page_visual_type(page_text: str) -> Optional[str]:
     return None
 
 
-def _save_pixmap_as_png(pix: pymupdf.Pixmap, dest_path: Path) -> Tuple[int, int]:
+def _save_pixmap_as_png(pix: Any, dest_path: Path) -> Tuple[int, int]:
     """Convert any PyMuPDF Pixmap (including CMYK/Indexed) to RGB and save as PNG."""
+    pymupdf = _get_pymupdf()
     if pix.n - pix.alpha > 3 or pix.colorspace is None:
         rgb_pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
         rgb_pix.save(str(dest_path))
@@ -132,6 +164,7 @@ def extract_images_from_pdf(
     output_dir: Optional[Path] = None,
 ) -> List[ExtractedImage]:
     """Find non-tiny embedded images and render figure/table pages to PNG under data/uploads/<paper_id>/images/."""
+    pymupdf = _get_pymupdf()
     settings = get_settings()
     images_dir = output_dir or (Path(settings.UPLOAD_DIR) / str(paper_id) / "images")
     images_dir.mkdir(parents=True, exist_ok=True)
@@ -221,6 +254,7 @@ def extract_images_from_pdf(
                 )
     finally:
         doc.close()
+        gc.collect()
 
     return extracted
 
@@ -237,6 +271,7 @@ def _scan_pdf_pages(
     min_chars: int = 50,
 ) -> Tuple[str, List[PageText], List[int], int]:
     """Scan PDF pages and separate text pages from nearly-empty (scanned) pages."""
+    pymupdf = _get_pymupdf()
     doc = pymupdf.open(str(pdf_path))
     try:
         meta_title = (doc.metadata or {}).get("title") or ""
@@ -312,6 +347,7 @@ def _render_scanned_pages(
     page_numbers: List[int],
 ) -> List[Tuple[int, Path]]:
     """Render scanned/low-text PDF pages to PNG under data/uploads/<paper_id>/images/."""
+    pymupdf = _get_pymupdf()
     settings = get_settings()
     images_dir = Path(settings.UPLOAD_DIR) / str(paper_id) / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
@@ -603,7 +639,12 @@ def ingest_pdf_file(
     text_contents = [c.content for c in text_chunks]
     vision_contents = [v["content"] for v in vision_records]
     all_contents = text_contents + vision_contents
-    embeddings = model.encode(all_contents, normalize_embeddings=True, show_progress_bar=False).tolist()
+    embeddings = model.encode(
+        all_contents,
+        batch_size=EMBED_BATCH_SIZE,
+        normalize_embeddings=True,
+        show_progress_bar=False,
+    ).tolist()
 
     chroma_ids: List[str] = []
     metadatas: List[Dict[str, Any]] = []
@@ -673,12 +714,16 @@ def ingest_pdf_file(
         )
 
     collection = get_project_collection(project.chroma_collection)
-    collection.add(
-        ids=chroma_ids,
-        embeddings=embeddings,
-        documents=all_contents,
-        metadatas=metadatas,
-    )
+    for start in range(0, len(chroma_ids), CHROMA_ADD_BATCH_SIZE):
+        end = start + CHROMA_ADD_BATCH_SIZE
+        collection.add(
+            ids=chroma_ids[start:end],
+            embeddings=embeddings[start:end],
+            documents=all_contents[start:end],
+            metadatas=metadatas[start:end],
+        )
+    del embeddings
+    gc.collect()
 
     try:
         db.add_all(db_chunks)

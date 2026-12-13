@@ -9,25 +9,34 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Install CPU-only PyTorch first to avoid ~2GB CUDA libraries on Render Free (512 MB RAM)
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch && \
+    pip install --no-cache-dir -r requirements.txt
 
 COPY schema.sql seed.py ./
 COPY backend ./backend
 COPY eval ./eval
 
 # Ensure persistent runtime directories exist
-RUN mkdir -p /app/data/chroma /app/data/uploads
+RUN mkdir -p /app/data/chroma /app/data/uploads /tmp/chroma /tmp/uploads
 
 ENV PYTHONUNBUFFERED=1 \
-    PORT=8000 \
+    PORT=10000 \
+    WEB_CONCURRENCY=1 \
+    OMP_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    TOKENIZERS_PARALLELISM=false \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    ANONYMIZED_TELEMETRY=False \
     CHROMA_PERSIST_DIR=/app/data/chroma \
     UPLOAD_DIR=/app/data/uploads \
     VISION_ENABLED=true \
     MAX_IMAGES_PER_PAPER=15
 
-EXPOSE 8000
+EXPOSE 10000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.getenv(\"PORT\", \"8000\")}/health')" || exit 1
+  CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.getenv(\"PORT\", \"10000\")}/health')" || exit 1
 
-CMD ["sh", "-c", "uvicorn backend.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+CMD ["sh", "-c", "exec uvicorn backend.main:app --host 0.0.0.0 --port ${PORT:-10000} --workers ${WEB_CONCURRENCY:-1}"]

@@ -1,18 +1,16 @@
 """Evaluation engine: per-field extraction accuracy and chunk-size/embedding retrieval hit rate."""
 
 import csv
+import gc
 import io
 import re
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
 from pydantic import BaseModel
-from sentence_transformers import SentenceTransformer
 from sqlalchemy.orm import Session, joinedload
 
-from backend.config import ROOT_DIR
+from backend.config import ROOT_DIR, get_settings
 from backend.ingest import chunk_pages, extract_pdf_pages, get_embedding_model
 from backend.models import Paper
 
@@ -98,11 +96,14 @@ class EvalTemplatesResponse(BaseModel):
     vision_labels_rows: List[Dict[str, str]] = []
 
 
-@lru_cache(maxsize=2)
-def _load_eval_model(model_name: str) -> SentenceTransformer:
-    if model_name == "all-MiniLM-L6-v2":
-        return get_embedding_model()
-    return SentenceTransformer(model_name)
+def _load_eval_model(model_name: str) -> Tuple[Any, bool]:
+    """Return (model, is_shared_singleton). Avoid keeping duplicate models cached in RAM."""
+    settings = get_settings()
+    if model_name == settings.EMBEDDING_MODEL or model_name == "all-MiniLM-L6-v2":
+        return get_embedding_model(), True
+    from sentence_transformers import SentenceTransformer
+
+    return SentenceTransformer(model_name, device="cpu"), False
 
 
 def _tokenize(text: str) -> set[str]:
@@ -248,7 +249,9 @@ def evaluate_extraction_accuracy(papers: List[Paper], labels_rows: List[Dict[str
             lim_texts = [lim.limitation_text for lim in matched.limitations]
             lim_ok = any(_text_match(exp_lim, lt, min_overlap=0.2) for lt in lim_texts)
             if not lim_ok:
-                vecs = embed_model.encode([exp_lim] + lim_texts, normalize_embeddings=True, show_progress_bar=False)
+                import numpy as np
+
+                vecs = embed_model.encode([exp_lim] + lim_texts, batch_size=16, normalize_embeddings=True, show_progress_bar=False)
                 sims = np.dot(vecs[1:], vecs[0])
                 lim_ok = bool(np.max(sims) >= 0.35)
 
@@ -337,12 +340,20 @@ def evaluate_retrieval_configs(
 
         for model_name in embedding_models:
             config_label = f"{c_size} tok | {model_name}"
+            model = None
+            is_shared = True
             try:
-                model = _load_eval_model(model_name)
-                c_vecs = np.asarray(model.encode(chunk_texts, normalize_embeddings=True, show_progress_bar=False))
-                q_vecs = np.asarray(model.encode(q_texts, normalize_embeddings=True, show_progress_bar=False))
+                import numpy as np
+
+                model, is_shared = _load_eval_model(model_name)
+                c_vecs = np.asarray(model.encode(chunk_texts, batch_size=16, normalize_embeddings=True, show_progress_bar=False))
+                q_vecs = np.asarray(model.encode(q_texts, batch_size=16, normalize_embeddings=True, show_progress_bar=False))
             except Exception:
                 continue
+            finally:
+                if model is not None and not is_shared:
+                    del model
+                    gc.collect()
 
             hit1 = hit3 = hit5 = page_hit5 = 0
             valid_q = 0
