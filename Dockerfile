@@ -9,15 +9,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-# Install CPU-only PyTorch first to avoid ~2GB CUDA libraries on Render Free (512 MB RAM)
-RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch && \
-    pip install --no-cache-dir -r requirements.txt
+# Install lightweight dependencies (Chroma ONNX runtime uses ~260 MiB total instead of PyTorch ~679 MiB)
+RUN pip install --no-cache-dir -r requirements.txt
 
 ENV HF_HOME=/app/.hf_cache \
-    HF_HUB_DISABLE_TELEMETRY=1
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    OMP_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1
 
-# Pre-cache default SentenceTransformer weights at image build time so the first upload never stalls downloading
-RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2', device='cpu')"
+# Pre-cache Chroma's SHA-256 verified ONNX all-MiniLM-L6-v2 weights (~79 MB) at image build time
+RUN python -c "from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2; ONNXMiniLM_L6_V2()._download_model_if_not_exists()"
 
 COPY schema.sql seed.py ./
 COPY backend ./backend

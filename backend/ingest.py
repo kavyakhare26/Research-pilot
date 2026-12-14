@@ -1,4 +1,4 @@
-"""PDF parsing (PyMuPDF), token-aware chunking, SentenceTransformer embeddings, and Chroma storage."""
+"""PDF parsing (PyMuPDF), token-aware chunking, low-memory ONNX embeddings, and Chroma storage."""
 
 import gc
 import hashlib
@@ -13,17 +13,15 @@ import uuid
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 from sqlalchemy.orm import Session
 
 from backend.config import get_settings
 from backend.llm import LLMConfigurationError, LLMQuotaExceededError, cached_analyze_image, cached_ocr_scanned_page
 from backend.memory import get_memory_mb, memory_trace, trim_memory
 from backend.models import Chunk, Paper, PaperImage, Project
-
-if TYPE_CHECKING:
-    from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +31,8 @@ MIN_IMAGE_HEIGHT = 120
 MIN_IMAGE_AREA = 25_000
 MAX_IMAGE_ASPECT_RATIO = 8.0
 PAGE_RENDER_DPI = 110
-EMBED_BATCH_SIZE = 8
-CHROMA_ADD_BATCH_SIZE = 16
+EMBED_BATCH_SIZE = 4
+CHROMA_ADD_BATCH_SIZE = 8
 
 _FIGURE_CAPTION_RE = re.compile(r"(?im)(?:^|\n)\s*(?:figure|fig\.?)\s+\d+\b")
 _TABLE_CAPTION_RE = re.compile(r"(?im)(?:^|\n)\s*table\s+\d+\b")
@@ -67,7 +65,81 @@ class TextChunk:
 
 
 _MODEL_LOCK = threading.Lock()
-_EMBEDDING_MODEL: Optional["SentenceTransformer"] = None
+_EMBEDDING_MODEL: Optional[Any] = None
+
+
+class _OnnxTokenizerAdapter:
+    """Untruncated tokenizers wrapper matching SentenceTransformer.tokenizer.encode()."""
+
+    def __init__(self, tokenizer_path: Path) -> None:
+        from tokenizers import Tokenizer
+
+        self._tok = Tokenizer.from_file(str(tokenizer_path))
+        self._tok.no_truncation()
+        self._tok.no_padding()
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
+        return list(self._tok.encode(text, add_special_tokens=add_special_tokens).ids)
+
+
+class _OnnxMiniLMEmbedder:
+    """Low-arena single-threaded ONNX all-MiniLM-L6-v2 embedder (~260 MiB total RSS vs ~679 MiB PyTorch)."""
+
+    def __init__(self, onnx_dir: Path) -> None:
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        self.tokenizer = _OnnxTokenizerAdapter(onnx_dir / "tokenizer.json")
+        self._infer_tok = Tokenizer.from_file(str(onnx_dir / "tokenizer.json"))
+        self._infer_tok.enable_truncation(max_length=256)
+        self._infer_tok.no_padding()
+
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 1
+        so.inter_op_num_threads = 1
+        so.enable_cpu_mem_arena = False
+        so.enable_mem_pattern = False
+        so.log_severity_level = 3
+        self._session = ort.InferenceSession(
+            str(onnx_dir / "model.onnx"),
+            providers=["CPUExecutionProvider"],
+            sess_options=so,
+        )
+
+    def encode(
+        self,
+        sentences: List[str],
+        batch_size: int = EMBED_BATCH_SIZE,
+        normalize_embeddings: bool = True,
+        show_progress_bar: bool = False,
+    ) -> np.ndarray:
+        if not sentences:
+            return np.empty((0, 384), dtype=np.float32)
+
+        step = max(1, min(int(batch_size or EMBED_BATCH_SIZE), 4))
+        parts: List[np.ndarray] = []
+        for i in range(0, len(sentences), step):
+            batch = [str(s) for s in sentences[i : i + step]]
+            encoded = [self._infer_tok.encode(t) for t in batch]
+            max_len = max(1, max(len(e.ids) for e in encoded))
+            input_ids = np.array([e.ids + [0] * (max_len - len(e.ids)) for e in encoded], dtype=np.int64)
+            mask = np.array(
+                [e.attention_mask + [0] * (max_len - len(e.attention_mask)) for e in encoded],
+                dtype=np.int64,
+            )
+            token_type_ids = np.zeros_like(input_ids, dtype=np.int64)
+            last_hidden = self._session.run(
+                None,
+                {"input_ids": input_ids, "attention_mask": mask, "token_type_ids": token_type_ids},
+            )[0]
+            mask_exp = np.broadcast_to(np.expand_dims(mask, -1), last_hidden.shape).astype(np.float32)
+            pooled = np.sum(last_hidden * mask_exp, axis=1) / np.clip(mask_exp.sum(axis=1), a_min=1e-9, a_max=None)
+            if normalize_embeddings:
+                norms = np.linalg.norm(pooled, axis=1, keepdims=True)
+                norms[norms == 0] = 1e-12
+                pooled = pooled / norms
+            parts.append(pooled.astype(np.float32))
+        return np.vstack(parts) if len(parts) > 1 else parts[0]
 
 
 def _get_pymupdf():
@@ -77,8 +149,8 @@ def _get_pymupdf():
     return pymupdf
 
 
-def get_embedding_model() -> "SentenceTransformer":
-    """Lazily load and cache a single CPU SentenceTransformer instance (avoids OOM at startup)."""
+def get_embedding_model() -> Any:
+    """Lazily load and cache the low-memory ONNX all-MiniLM-L6-v2 embedder (~260 MiB vs PyTorch ~679 MiB)."""
     global _EMBEDDING_MODEL
     if _EMBEDDING_MODEL is not None:
         return _EMBEDDING_MODEL
@@ -86,15 +158,21 @@ def get_embedding_model() -> "SentenceTransformer":
     with _MODEL_LOCK:
         if _EMBEDDING_MODEL is None:
             os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-            from sentence_transformers import SentenceTransformer
+            from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
 
-            settings = get_settings()
+            onnx_ef = ONNXMiniLM_L6_V2()
             try:
+                onnx_ef._download_model_if_not_exists()
+                onnx_dir = Path(onnx_ef.DOWNLOAD_PATH) / onnx_ef.EXTRACTED_FOLDER_NAME
+                _EMBEDDING_MODEL = _OnnxMiniLMEmbedder(onnx_dir)
+            except Exception as onnx_exc:
+                logger.warning("[ingest] ONNX embedder init failed (%s); trying local fallback", onnx_exc)
+                from sentence_transformers import SentenceTransformer
+
+                settings = get_settings()
                 _EMBEDDING_MODEL = SentenceTransformer(
                     settings.EMBEDDING_MODEL, device="cpu", local_files_only=True
                 )
-            except Exception:
-                _EMBEDDING_MODEL = SentenceTransformer(settings.EMBEDDING_MODEL, device="cpu")
     return _EMBEDDING_MODEL
 
 

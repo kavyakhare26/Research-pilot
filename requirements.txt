@@ -9,7 +9,6 @@ python-multipart>=0.0.12
 PyJWT>=2.9.0
 bcrypt>=4.2.0
 PyMuPDF>=1.24.10
-sentence-transformers>=3.2.0
 chromadb>=0.5.18
 scikit-learn>=1.5.2
 google-genai>=1.0.0

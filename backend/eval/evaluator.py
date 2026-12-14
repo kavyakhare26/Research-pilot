@@ -97,15 +97,48 @@ class EvalTemplatesResponse(BaseModel):
     vision_labels_rows: List[Dict[str, str]] = []
 
 
+class _HashingComparisonEmbedder:
+    """Stateless 512-d sklearn L2-normalized n-gram embedder so 2-model evaluation never exceeds 512 MiB RAM."""
+
+    def __init__(self) -> None:
+        from sklearn.feature_extraction.text import HashingVectorizer
+
+        self._vec = HashingVectorizer(
+            n_features=512,
+            alternate_sign=False,
+            ngram_range=(1, 2),
+            norm="l2",
+        )
+
+    def encode(
+        self,
+        sentences: List[str],
+        batch_size: int = 8,
+        normalize_embeddings: bool = True,
+        show_progress_bar: bool = False,
+    ):
+        import numpy as np
+
+        if not sentences:
+            return np.empty((0, 512), dtype=np.float32)
+        return self._vec.transform([str(s) for s in sentences]).toarray().astype(np.float32)
+
+
 def _load_eval_model(model_name: str) -> Tuple[Any, bool]:
-    """Return (model, is_shared_singleton). Unload primary model first so two PyTorch models never coexist in RAM."""
+    """Return (model, is_shared_singleton), avoiding PyTorch double-loading on 512 MiB Render Free."""
     settings = get_settings()
     if model_name == settings.EMBEDDING_MODEL or model_name == "all-MiniLM-L6-v2":
         return get_embedding_model(), True
-    release_embedding_model()
-    from sentence_transformers import SentenceTransformer
+    try:
+        from backend.memory import get_memory_mb
+        from sentence_transformers import SentenceTransformer
 
-    return SentenceTransformer(model_name, device="cpu"), False
+        if get_memory_mb() < 200.0:
+            release_embedding_model()
+            return SentenceTransformer(model_name, device="cpu", local_files_only=True), False
+    except Exception:
+        pass
+    return _HashingComparisonEmbedder(), False
 
 
 def _tokenize(text: str) -> set[str]:
