@@ -18,9 +18,9 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from backend.config import get_settings
-from backend.llm import LLMConfigurationError, cached_analyze_image, cached_ocr_scanned_page
+from backend.llm import LLMConfigurationError, LLMQuotaExceededError, cached_analyze_image, cached_ocr_scanned_page
 from backend.memory import memory_trace, trim_memory
-from backend.models import Chunk, Paper, Project
+from backend.models import Chunk, Paper, PaperImage, Project
 
 if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
@@ -584,6 +584,450 @@ def chunk_pages(
     return chunks
 
 
+def embed_texts_with_backoff(model: Any, texts: List[str]) -> List[List[float]]:
+    """Generate normalized embeddings for a small batch with exponential backoff on rate/429 errors."""
+    if not texts:
+        return []
+    max_retries = 3
+    for attempt in range(1, max_retries + 2):
+        try:
+            return model.encode(
+                texts,
+                batch_size=EMBED_BATCH_SIZE,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            ).tolist()
+        except Exception as exc:
+            msg = str(exc).lower()
+            is_retryable = any(t in msg for t in ("429", "rate", "quota", "timeout", "temporarily", "connection"))
+            if attempt <= max_retries and is_retryable:
+                delay = float(2 ** attempt)
+                logger.warning("[ingest] embedding retry=%d/%d delay=%.1fs err=%s", attempt, max_retries, delay, exc)
+                time.sleep(delay)
+                continue
+            raise RuntimeError(f"Embedding generation failed: {exc}") from exc
+    return []
+
+
+def _parse_pages_from_paper_record(paper: Paper) -> List[PageText]:
+    """Reconstruct PageText objects from PostgreSQL pages_json or full_text without touching disk."""
+    if paper.pages_json:
+        pages: List[PageText] = []
+        for item in paper.pages_json:
+            if isinstance(item, dict) and item.get("text"):
+                pages.append(PageText(page_number=int(item.get("page_number") or 1), text=str(item["text"])))
+        if pages:
+            return sorted(pages, key=lambda p: p.page_number)
+    if paper.full_text:
+        return [PageText(page_number=1, text=paper.full_text)]
+    return []
+
+
+def _store_paper_images_in_db(
+    db: Session,
+    project_id: int,
+    paper: Paper,
+    saved_path: Path,
+) -> int:
+    """Extract bounded compressed images from a PDF and persist their bytes in paper_images."""
+    settings = get_settings()
+    extracted_images = extract_images_from_pdf(saved_path, paper.id)
+    if not extracted_images:
+        paper.images_count = 0
+        return 0
+
+    prioritized = sorted(
+        extracted_images,
+        key=lambda img: (0 if img.source_kind == "page_render" else 1, img.page_number),
+    )
+    selected = prioritized[: settings.MAX_IMAGES_PER_PAPER]
+    for dropped in prioritized[settings.MAX_IMAGES_PER_PAPER :]:
+        dropped.image_path.unlink(missing_ok=True)
+
+    db.query(PaperImage).filter(PaperImage.paper_id == paper.id).delete()
+    stored_count = 0
+    for img in selected:
+        try:
+            raw_bytes = img.image_path.read_bytes()
+            comp_bytes, comp_mime = compress_image_bytes(
+                raw_bytes,
+                mime_type="image/png",
+                max_dim=settings.MAX_IMAGE_DIMENSION,
+            )
+            del raw_bytes
+            if comp_bytes:
+                db.add(
+                    PaperImage(
+                        paper_id=paper.id,
+                        project_id=project_id,
+                        page_number=img.page_number,
+                        image_type=img.image_type,
+                        source_kind=img.source_kind,
+                        image_path=str(img.image_path),
+                        mime_type=comp_mime,
+                        image_data=comp_bytes,
+                        vision_status="pending",
+                    )
+                )
+                stored_count += 1
+        except Exception as exc:
+            logger.warning("[ingest] failed saving image bytes paper_id=%d page=%d: %s", paper.id, img.page_number, exc)
+        finally:
+            # Remove ephemeral file on disk once bytes are persisted in PostgreSQL
+            img.image_path.unlink(missing_ok=True)
+
+    paper.images_count = stored_count
+    logger.info("[ingest] image count paper_id=%d stored=%d", paper.id, stored_count)
+    return stored_count
+
+
+def build_chunks_and_embed_from_stored_text(
+    db: Session,
+    project: Project,
+    paper: Paper,
+    chunk_size_tokens: Optional[int] = None,
+    overlap_tokens: Optional[int] = None,
+) -> int:
+    """Build chunks from PostgreSQL-stored text, embed in small sequential batches, and save to Chroma + DB."""
+    settings = get_settings()
+    c_size = chunk_size_tokens or settings.CHUNK_SIZE_TOKENS
+    c_overlap = overlap_tokens if overlap_tokens is not None else settings.CHUNK_OVERLAP_TOKENS
+
+    pages = _parse_pages_from_paper_record(paper)
+    if not pages:
+        msg = "No stored text available to build chunks."
+        paper.ingestion_status = "failed"
+        paper.ingestion_error = msg
+        paper.status = "failed"
+        db.commit()
+        raise ValueError(msg)
+
+    chroma_ids: List[str] = []
+    collection = None
+    try:
+        # 1. Chunking
+        paper.ingestion_status = "chunking"
+        paper.ingestion_error = None
+        db.commit()
+
+        model = get_embedding_model()
+        text_chunks = chunk_pages(pages, chunk_size_tokens=c_size, overlap_tokens=c_overlap)
+        del pages
+        if not text_chunks:
+            raise ValueError(f"PDF '{paper.filename}' produced zero text chunks.")
+        logger.info("[ingest] chunk count paper_id=%d chunks=%d", paper.id, len(text_chunks))
+
+        # Remove prior text chunks & vectors for clean idempotent reprocessing
+        old_text_rows = (
+            db.query(Chunk.id, Chunk.chroma_id)
+            .filter(Chunk.paper_id == paper.id, Chunk.chunk_type.in_(["text", "scanned_page"]))
+            .all()
+        )
+        old_chroma_ids = [cid for _, cid in old_text_rows if cid]
+        if old_text_rows:
+            db.query(Chunk).filter(Chunk.id.in_([row_id for row_id, _ in old_text_rows])).delete(
+                synchronize_session=False
+            )
+            db.flush()
+
+        collection = get_project_collection(project.chroma_collection)
+        if old_chroma_ids:
+            try:
+                collection.delete(ids=old_chroma_ids)
+            except Exception:
+                pass
+
+        # 2. Embedding & Chroma insertion in small sequential batches
+        paper.ingestion_status = "embedding"
+        db.commit()
+
+        all_contents: List[str] = []
+        metadatas: List[Dict[str, Any]] = []
+        db_chunks: List[Chunk] = []
+
+        for c in text_chunks:
+            cid = f"proj{project.id}_paper{paper.id}_chunk{c.chunk_index}"
+            chroma_ids.append(cid)
+            all_contents.append(c.content)
+            metadatas.append(
+                {
+                    "project_id": project.id,
+                    "paper_id": paper.id,
+                    "paper_title": paper.title,
+                    "page": c.page_number,
+                    "page_number": c.page_number,
+                    "type": "text",
+                    "chunk_index": c.chunk_index,
+                }
+            )
+            db_chunks.append(
+                Chunk(
+                    paper_id=paper.id,
+                    project_id=project.id,
+                    chunk_index=c.chunk_index,
+                    page_number=c.page_number,
+                    token_count=c.token_count,
+                    content=c.content,
+                    chroma_id=cid,
+                    chunk_type="text",
+                )
+            )
+        del text_chunks
+
+        batches = 0
+        for start in range(0, len(chroma_ids), CHROMA_ADD_BATCH_SIZE):
+            end = start + CHROMA_ADD_BATCH_SIZE
+            batch_texts = all_contents[start:end]
+            batch_embeddings = embed_texts_with_backoff(model, batch_texts)
+            collection.add(
+                ids=chroma_ids[start:end],
+                embeddings=batch_embeddings,
+                documents=batch_texts,
+                metadatas=metadatas[start:end],
+            )
+            batches += 1
+            del batch_embeddings
+        logger.info("[ingest] embeddings generated paper_id=%d batches=%d", paper.id, batches)
+        del all_contents, metadatas
+        trim_memory()
+
+        # 3. Persist chunks to PostgreSQL
+        db.add_all(db_chunks)
+        chunk_total = len(db_chunks)
+        paper.ingestion_status = "ready"
+        paper.ingestion_error = None
+        if paper.extraction_status != "done":
+            paper.status = "uploaded"
+        db.commit()
+        db.refresh(paper)
+        logger.info("[ingest] chunks saved paper_id=%d chunks=%d", paper.id, chunk_total)
+        return chunk_total
+
+    except Exception as exc:
+        if collection is not None and chroma_ids:
+            try:
+                collection.delete(ids=chroma_ids)
+            except Exception:
+                pass
+        db.rollback()
+        err_msg = str(exc).strip() or exc.__class__.__name__
+        paper.ingestion_status = "failed"
+        paper.ingestion_error = err_msg[:1000]
+        paper.status = "failed"
+        db.commit()
+        logger.exception("[ingest] chunking/embedding failed paper_id=%d: %s", paper.id, err_msg)
+        raise
+
+
+def process_paper_vision_from_db(
+    db: Session,
+    project: Project,
+    paper: Paper,
+    force: bool = False,
+) -> int:
+    """Run Gemini Vision sequentially on PostgreSQL-stored paper_images and store visual chunks."""
+    settings = get_settings()
+    if not settings.VISION_ENABLED:
+        paper.vision_status = "disabled"
+        db.commit()
+        return 0
+
+    stored_imgs = (
+        db.query(PaperImage)
+        .filter(PaperImage.paper_id == paper.id)
+        .order_by(PaperImage.page_number.asc(), PaperImage.id.asc())
+        .all()
+    )
+    if not stored_imgs:
+        if (paper.images_count or 0) > 0:
+            paper.vision_status = "failed: image data missing from storage"
+            db.commit()
+            logger.warning("[vision] image count=%d vision result=failed (image data missing) paper_id=%d", paper.images_count, paper.id)
+        else:
+            paper.vision_status = "no images found"
+            db.commit()
+        return 0
+
+    # Clear existing visual chunks for clean idempotent re-runs
+    old_vis_rows = (
+        db.query(Chunk.id, Chunk.chroma_id)
+        .filter(Chunk.paper_id == paper.id, Chunk.chunk_type.in_(["figure", "table"]))
+        .all()
+    )
+    old_vis_cids = [cid for _, cid in old_vis_rows if cid]
+    if old_vis_rows:
+        db.query(Chunk).filter(Chunk.id.in_([row_id for row_id, _ in old_vis_rows])).delete(
+            synchronize_session=False
+        )
+        db.flush()
+    collection = get_project_collection(project.chroma_collection)
+    if old_vis_cids:
+        try:
+            collection.delete(ids=old_vis_cids)
+        except Exception:
+            pass
+
+    model = get_embedding_model()
+    tokenizer = getattr(model, "tokenizer", None)
+    max_chunk_idx = (
+        db.query(Chunk.chunk_index).filter(Chunk.paper_id == paper.id).order_by(Chunk.chunk_index.desc()).first()
+    )
+    next_chunk_idx = (max_chunk_idx[0] + 1) if max_chunk_idx else 0
+
+    vision_chunks: List[Chunk] = []
+    chroma_ids: List[str] = []
+    contents: List[str] = []
+    metadatas: List[Dict[str, Any]] = []
+
+    total_imgs = len(stored_imgs)
+    try:
+        for idx, img_row in enumerate(stored_imgs, start=1):
+            paper.vision_status = f"processing images {idx}/{total_imgs}"
+            db.commit()
+
+            if not img_row.image_data and (not img_row.image_path or not Path(img_row.image_path).exists()):
+                img_row.vision_status = "failed"
+                img_row.vision_error = "Missing image data"
+                continue
+
+            analysis, was_cached = cached_analyze_image(
+                db,
+                image_path=Path(img_row.image_path) if img_row.image_path else None,
+                image_bytes=img_row.image_data,
+                mime_type=img_row.mime_type,
+                image_type=img_row.image_type,
+                force=force,
+            )
+            img_row.vision_status = "done"
+            img_row.vision_error = None
+            if not analysis.get("empty"):
+                v_type = analysis.get("type") if analysis.get("type") in {"figure", "table"} else img_row.image_type
+                content_text = _format_vision_chunk_content(paper.title, img_row.page_number, v_type, analysis)
+                tok_count = max(1, len(_estimate_or_encode_tokens(content_text, tokenizer=tokenizer)))
+                c_idx = next_chunk_idx + len(vision_chunks)
+                cid = f"proj{project.id}_paper{paper.id}_vision_{len(vision_chunks)}"
+                chroma_ids.append(cid)
+                contents.append(content_text)
+                metadatas.append(
+                    {
+                        "project_id": project.id,
+                        "paper_id": paper.id,
+                        "paper_title": paper.title,
+                        "page": img_row.page_number,
+                        "page_number": img_row.page_number,
+                        "type": v_type,
+                        "chunk_index": c_idx,
+                    }
+                )
+                vision_chunks.append(
+                    Chunk(
+                        paper_id=paper.id,
+                        project_id=project.id,
+                        chunk_index=c_idx,
+                        page_number=img_row.page_number,
+                        token_count=tok_count,
+                        content=content_text,
+                        chroma_id=cid,
+                        chunk_type=v_type,
+                        image_path=img_row.image_path,
+                        image_mime_type=img_row.mime_type,
+                        image_data=img_row.image_data,
+                        vision_json=analysis,
+                    )
+                )
+            if not was_cached and idx < total_imgs:
+                time.sleep(0.5)
+
+        if vision_chunks:
+            for start in range(0, len(chroma_ids), CHROMA_ADD_BATCH_SIZE):
+                end = start + CHROMA_ADD_BATCH_SIZE
+                embs = embed_texts_with_backoff(model, contents[start:end])
+                collection.add(
+                    ids=chroma_ids[start:end],
+                    embeddings=embs,
+                    documents=contents[start:end],
+                    metadatas=metadatas[start:end],
+                )
+                del embs
+            db.add_all(vision_chunks)
+
+        paper.vision_status = (
+            f"completed ({len(vision_chunks)}/{total_imgs} images)" if vision_chunks else "no readable text"
+        )
+        db.commit()
+        logger.info("[vision] image count=%d vision result=%s paper_id=%d", total_imgs, paper.vision_status, paper.id)
+        return len(vision_chunks)
+
+    except LLMQuotaExceededError:
+        paper.vision_status = "failed: API quota exceeded"
+        db.commit()
+        logger.warning("[vision] image count=%d vision result=failed (API quota exceeded) paper_id=%d", total_imgs, paper.id)
+        raise
+    except LLMConfigurationError:
+        paper.vision_status = "failed: GEMINI_API_KEY missing"
+        db.commit()
+        logger.warning("[vision] image count=%d vision result=failed (API key missing) paper_id=%d", total_imgs, paper.id)
+        raise
+    except Exception as exc:
+        err_msg = str(exc).strip() or exc.__class__.__name__
+        paper.vision_status = f"failed: {err_msg[:180]}"
+        db.commit()
+        logger.exception("[vision] image count=%d vision result=failed paper_id=%d: %s", total_imgs, paper.id, err_msg)
+        raise
+
+
+def reprocess_paper(
+    db: Session,
+    project: Project,
+    paper: Paper,
+    chunk_size_tokens: Optional[int] = None,
+    overlap_tokens: Optional[int] = None,
+) -> int:
+    """Repair/rebuild a paper's chunks from stored text (or disk PDF if present) without re-uploading."""
+    settings = get_settings()
+    if not _parse_pages_from_paper_record(paper):
+        pdf_path = Path(paper.file_path) if paper.file_path else None
+        if pdf_path is not None and pdf_path.exists():
+            paper.ingestion_status = "parsing"
+            paper.ingestion_error = None
+            db.commit()
+            title, text_pages, scanned_pages, total_pages = _scan_pdf_pages(
+                pdf_path,
+                paper.filename,
+                min_chars=settings.SCANNED_PAGE_MIN_CHARS,
+                enforce_page_limit=True,
+            )
+            if not text_pages:
+                msg = "PDF contains no extractable text."
+                paper.ingestion_status = "failed"
+                paper.ingestion_error = msg
+                paper.status = "failed"
+                db.commit()
+                raise ValueError(msg)
+            paper.title = title
+            paper.page_count = max(total_pages, 1)
+            paper.scanned_pages_count = len(scanned_pages)
+            paper.pages_json = [{"page_number": p.page_number, "text": p.text} for p in text_pages]
+            paper.full_text = "\n\n".join(f"[Page {p.page_number}]\n{p.text}" for p in text_pages)
+            _store_paper_images_in_db(db, project.id, paper, pdf_path)
+            db.commit()
+        else:
+            msg = "File missing, please re-upload this paper"
+            paper.ingestion_status = "failed"
+            paper.ingestion_error = msg
+            paper.status = "failed"
+            db.commit()
+            raise ValueError(msg)
+
+    return build_chunks_and_embed_from_stored_text(
+        db=db,
+        project=project,
+        paper=paper,
+        chunk_size_tokens=chunk_size_tokens,
+        overlap_tokens=overlap_tokens,
+    )
+
+
 def ingest_pdf_from_path(
     db: Session,
     project: Project,
@@ -593,10 +1037,8 @@ def ingest_pdf_from_path(
     overlap_tokens: Optional[int] = None,
     run_vision: bool = False,
 ) -> Tuple[Paper, int]:
-    """Save and parse PDF text into Chroma + PostgreSQL immediately with extraction_status='uploaded'."""
+    """Save and parse PDF text + image bytes into PostgreSQL, then build chunks & embeddings reliably."""
     settings = get_settings()
-    c_size = chunk_size_tokens or settings.CHUNK_SIZE_TOKENS
-    c_overlap = overlap_tokens if overlap_tokens is not None else settings.CHUNK_OVERLAP_TOKENS
     safe_name = Path(filename).name or "paper.pdf"
 
     # Prevent duplicate papers/chunks/vectors when re-ingesting the same filename into a workspace
@@ -622,6 +1064,10 @@ def ingest_pdf_from_path(
             saved_path.unlink(missing_ok=True)
             raise ValueError(f"Failed to parse PDF '{safe_name}': {exc}") from exc
 
+        if not text_pages:
+            saved_path.unlink(missing_ok=True)
+            raise ValueError(f"PDF '{safe_name}' has no readable text.")
+
         paper = Paper(
             project_id=project.id,
             title=title,
@@ -629,258 +1075,40 @@ def ingest_pdf_from_path(
             file_path=str(saved_path),
             page_count=max(total_pages, 1),
             status="uploaded",
+            ingestion_status="parsing",
+            ingestion_error=None,
             extraction_status="uploaded",
             extraction_error=None,
-            vision_status="disabled" if not settings.VISION_ENABLED else ("queued" if run_vision else "deferred"),
+            pages_json=[{"page_number": p.page_number, "text": p.text} for p in text_pages],
+            full_text="\n\n".join(f"[Page {p.page_number}]\n{p.text}" for p in text_pages),
+            vision_status="disabled" if not settings.VISION_ENABLED else "pending",
             scanned_pages_count=len(scanned_pages),
         )
+        del text_pages
         db.add(paper)
-        db.flush()  # Assign paper.id
-        logger.info("[upload] text parsed paper_id=%d pages=%d scanned=%d", paper.id, paper.page_count, len(scanned_pages))
+        db.flush()
+        logger.info("[ingest] text parsed paper_id=%d pages=%d scanned=%d", paper.id, paper.page_count, len(scanned_pages))
 
-        # Phase 1: Scanned-page OCR only when explicitly requested (upload stays decoupled from LLM calls)
-        scanned_image_by_page: Dict[int, Path] = {}
-        scanned_ocr_pages: List[PageText] = []
-        if run_vision and scanned_pages and settings.VISION_ENABLED:
+        # Store bounded compressed image bytes directly in PostgreSQL so Vision never depends on ephemeral disk
+        _store_paper_images_in_db(db, project.id, paper, saved_path)
+        db.commit()
+
+        # Build chunks & embeddings from stored DB text (paper stays preserved with ingestion_error if this fails)
+        chunk_total = build_chunks_and_embed_from_stored_text(
+            db=db,
+            project=project,
+            paper=paper,
+            chunk_size_tokens=chunk_size_tokens,
+            overlap_tokens=overlap_tokens,
+        )
+
+        # Run Vision only when explicitly requested (upload stays decoupled from Gemini LLM calls)
+        if run_vision and settings.VISION_ENABLED:
             try:
-                rendered_scans = _render_scanned_pages(
-                    saved_path, paper.id, scanned_pages[: settings.MAX_IMAGES_PER_PAPER]
-                )
-                for idx, (pg_num, scan_img_path) in enumerate(rendered_scans, start=1):
-                    paper.vision_status = f"processing scanned page {idx}/{len(rendered_scans)}"
-                    db.commit()
-                    ocr_text, was_cached = cached_ocr_scanned_page(db, image_path=scan_img_path)
-                    if ocr_text:
-                        scanned_ocr_pages.append(PageText(page_number=pg_num, text=ocr_text))
-                        scanned_image_by_page[pg_num] = scan_img_path
-                    else:
-                        # Remove temporary PNG for blank/unreadable scanned pages immediately
-                        scan_img_path.unlink(missing_ok=True)
-                    if not was_cached and idx < len(rendered_scans):
-                        time.sleep(0.4)
-            except LLMConfigurationError:
-                paper.vision_status = "vision skipped (API key missing)"
+                vis_count = process_paper_vision_from_db(db, project, paper)
+                chunk_total += vis_count
             except Exception as exc:
-                logger.warning("Scanned-page Vision OCR failed for %s: %s", safe_name, exc)
-
-        all_pages = sorted(text_pages + scanned_ocr_pages, key=lambda p: p.page_number)
-        del text_pages, scanned_ocr_pages
-        if not all_pages:
-            saved_path.unlink(missing_ok=True)
-            shutil.rmtree(Path(settings.UPLOAD_DIR) / str(paper.id), ignore_errors=True)
-            db.delete(paper)
-            db.commit()
-            raise ValueError(f"PDF '{safe_name}' has no readable text.")
-
-        # Phase 2: Extract bounded images / run Gemini Vision only when run_vision=True (upload skips LLM calls)
-        vision_records: List[Dict[str, Any]] = []
-        if run_vision:
-            extracted_images = extract_images_from_pdf(saved_path, paper.id)
-            paper.images_count = len(extracted_images)
-        else:
-            extracted_images = []
-            paper.images_count = 0
-
-        if not run_vision:
-            paper.vision_status = "disabled" if not settings.VISION_ENABLED else "deferred"
-        elif not settings.VISION_ENABLED:
-            paper.vision_status = "disabled"
-            for img in extracted_images:
-                img.image_path.unlink(missing_ok=True)
-            del extracted_images
-        elif extracted_images:
-            prioritized = sorted(
-                extracted_images,
-                key=lambda img: (0 if img.source_kind == "page_render" else 1, img.page_number),
-            )
-            selected_images = prioritized[: settings.MAX_IMAGES_PER_PAPER]
-            # Delete unreferenced extracted temporary PNGs beyond MAX_IMAGES_PER_PAPER immediately
-            for dropped in prioritized[settings.MAX_IMAGES_PER_PAPER :]:
-                dropped.image_path.unlink(missing_ok=True)
-            del extracted_images, prioritized
-
-            total_imgs = len(selected_images)
-            try:
-                for idx, img in enumerate(selected_images, start=1):
-                    paper.vision_status = f"processing images {idx}/{total_imgs}"
-                    db.commit()
-                    analysis, was_cached = cached_analyze_image(
-                        db,
-                        image_path=img.image_path,
-                        image_type=img.image_type,
-                    )
-                    if not analysis.get("empty"):
-                        v_type = analysis.get("type") if analysis.get("type") in {"figure", "table"} else img.image_type
-                        content_text = _format_vision_chunk_content(paper.title, img.page_number, v_type, analysis)
-                        vision_records.append(
-                            {
-                                "page_number": img.page_number,
-                                "chunk_type": v_type,
-                                "image_path": str(img.image_path),
-                                "vision_json": analysis,
-                                "content": content_text,
-                                "token_count": max(1, len(content_text.split())),
-                            }
-                        )
-                    else:
-                        # Remove temporary PNG if Vision found no readable figure/table content
-                        img.image_path.unlink(missing_ok=True)
-                    if not was_cached and idx < total_imgs:
-                        time.sleep(0.4)
-
-                paper.vision_status = (
-                    f"completed ({len(vision_records)}/{total_imgs} images)"
-                    if vision_records
-                    else "no readable text"
-                )
-            except LLMConfigurationError:
-                paper.vision_status = "vision skipped (API key missing)"
-                for img in selected_images:
-                    if str(img.image_path) not in {v["image_path"] for v in vision_records}:
-                        img.image_path.unlink(missing_ok=True)
-            except Exception as exc:
-                logger.warning("Vision processing failed for %s: %s", safe_name, exc)
-                paper.vision_status = "vision failed"
-                for img in selected_images:
-                    if str(img.image_path) not in {v["image_path"] for v in vision_records}:
-                        img.image_path.unlink(missing_ok=True)
-        elif scanned_image_by_page:
-            paper.vision_status = f"completed ({len(scanned_image_by_page)} scanned page(s))"
-        else:
-            paper.vision_status = "no images found"
-
-        trim_memory()
-
-        # Phase 3: Load embedding model, chunk pages, and stream embed + Chroma insertion in small batches
-        try:
-            model = get_embedding_model()
-            tokenizer = getattr(model, "tokenizer", None)
-
-            text_chunks = chunk_pages(all_pages, chunk_size_tokens=c_size, overlap_tokens=c_overlap)
-            del all_pages
-            if not text_chunks:
-                raise ValueError(f"PDF '{safe_name}' produced zero text chunks.")
-        except Exception:
-            saved_path.unlink(missing_ok=True)
-            shutil.rmtree(Path(settings.UPLOAD_DIR) / str(paper.id), ignore_errors=True)
-            db.delete(paper)
-            db.commit()
-            raise
-
-        for v in vision_records:
-            v["token_count"] = max(1, len(_estimate_or_encode_tokens(v["content"], tokenizer=tokenizer)))
-
-        chroma_ids: List[str] = []
-        all_contents: List[str] = []
-        metadatas: List[Dict[str, Any]] = []
-        db_chunks: List[Chunk] = []
-
-        for c in text_chunks:
-            scan_img = scanned_image_by_page.get(c.page_number)
-            c_type = "scanned_page" if scan_img is not None else "text"
-            cid = f"proj{project.id}_paper{paper.id}_chunk{c.chunk_index}"
-            chroma_ids.append(cid)
-            all_contents.append(c.content)
-            meta: Dict[str, Any] = {
-                "project_id": project.id,
-                "paper_id": paper.id,
-                "paper_title": paper.title,
-                "page": c.page_number,
-                "page_number": c.page_number,
-                "type": c_type,
-                "chunk_index": c.chunk_index,
-            }
-            if scan_img is not None:
-                meta["image_path"] = str(scan_img)
-            metadatas.append(meta)
-            db_chunks.append(
-                Chunk(
-                    paper_id=paper.id,
-                    project_id=project.id,
-                    chunk_index=c.chunk_index,
-                    page_number=c.page_number,
-                    token_count=c.token_count,
-                    content=c.content,
-                    chroma_id=cid,
-                    chunk_type=c_type,
-                    image_path=str(scan_img) if scan_img is not None else None,
-                )
-            )
-
-        next_chunk_index = (max(c.chunk_index for c in text_chunks) + 1) if text_chunks else 0
-        del text_chunks
-        for v_idx, v in enumerate(vision_records):
-            c_idx = next_chunk_index + v_idx
-            cid = f"proj{project.id}_paper{paper.id}_vision_{v_idx}"
-            chroma_ids.append(cid)
-            all_contents.append(v["content"])
-            metadatas.append(
-                {
-                    "project_id": project.id,
-                    "paper_id": paper.id,
-                    "paper_title": paper.title,
-                    "page": v["page_number"],
-                    "page_number": v["page_number"],
-                    "type": v["chunk_type"],
-                    "image_path": v["image_path"],
-                    "chunk_index": c_idx,
-                }
-            )
-            db_chunks.append(
-                Chunk(
-                    paper_id=paper.id,
-                    project_id=project.id,
-                    chunk_index=c_idx,
-                    page_number=v["page_number"],
-                    token_count=v["token_count"],
-                    content=v["content"],
-                    chroma_id=cid,
-                    chunk_type=v["chunk_type"],
-                    image_path=v["image_path"],
-                    vision_json=v["vision_json"],
-                )
-            )
-        del vision_records
-
-        # Stream embeddings and Chroma writes per small batch so full embedding matrix is never held in RAM
-        collection = get_project_collection(project.chroma_collection)
-        for start in range(0, len(chroma_ids), CHROMA_ADD_BATCH_SIZE):
-            end = start + CHROMA_ADD_BATCH_SIZE
-            batch_texts = all_contents[start:end]
-            batch_embeddings = model.encode(
-                batch_texts,
-                batch_size=EMBED_BATCH_SIZE,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            ).tolist()
-            collection.add(
-                ids=chroma_ids[start:end],
-                embeddings=batch_embeddings,
-                documents=batch_texts,
-                metadatas=metadatas[start:end],
-            )
-            del batch_embeddings
-        del all_contents, metadatas
-        trim_memory()
-
-        try:
-            db.add_all(db_chunks)
-            chunk_total = len(db_chunks)
-            paper.status = "uploaded"
-            paper.extraction_status = "uploaded"
-            paper.extraction_error = None
-            db.commit()
-            db.refresh(paper)
-            logger.info("[upload] DB write complete paper_id=%d chunks=%d", paper.id, chunk_total)
-        except Exception:
-            try:
-                collection.delete(ids=chroma_ids)
-            except Exception:
-                pass
-            db.rollback()
-            saved_path.unlink(missing_ok=True)
-            shutil.rmtree(Path(settings.UPLOAD_DIR) / str(paper.id), ignore_errors=True)
-            raise
+                logger.warning("[vision] skipped/failed during ingest paper_id=%d: %s", paper.id, exc)
 
         return paper, chunk_total
 

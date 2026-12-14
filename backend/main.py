@@ -11,7 +11,7 @@ from typing import Deque, Dict, List, Literal, Optional
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session, joinedload
@@ -25,7 +25,13 @@ from backend.evidence import ProjectEvidenceResponse, compute_project_evidence_s
 from backend.extract import extract_paper_structured
 from backend.gaps import GapDetectionResponse, detect_project_gaps, list_project_gaps
 from backend.graph import PaperGraphResponse, build_paper_graph
-from backend.ingest import delete_paper_artifacts, delete_project_vectors, ingest_pdf_from_path
+from backend.ingest import (
+    delete_paper_artifacts,
+    delete_project_vectors,
+    ingest_pdf_from_path,
+    process_paper_vision_from_db,
+    reprocess_paper,
+)
 from backend.llm import LLMConfigurationError, LLMQuotaExceededError, LLMValidationError, cached_understand_audio
 from backend.memory import get_memory_mb, heavy_operation_guard, memory_trace, trim_memory
 from backend.models import (
@@ -47,6 +53,7 @@ from backend.models import (
     PaperDetailResponse,
     PaperExtractionPayload,
     PaperExtractionResponse,
+    PaperReprocessItemResponse,
     PaperSummaryResponse,
     PaperUploadItemResponse,
     Project,
@@ -240,6 +247,8 @@ def _paper_to_summary(db: Session, paper: Paper) -> PaperSummaryResponse:
         page_count=paper.page_count,
         paper_type=paper.paper_type,
         status=paper.status,
+        ingestion_status=paper.ingestion_status,
+        ingestion_error=paper.ingestion_error,
         extraction_status=paper.extraction_status,
         extraction_error=paper.extraction_error,
         vision_status=paper.vision_status,
@@ -762,6 +771,142 @@ def extract_all_papers(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
 
+@app.post(
+    "/api/projects/{project_id}/papers/{paper_id}/vision/process",
+    response_model=PaperSummaryResponse,
+    tags=["Vision"],
+)
+def process_single_paper_vision(
+    project_id: int,
+    paper_id: int,
+    force: bool = Query(default=False),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Retry only the Gemini Vision stage using image bytes stored in PostgreSQL."""
+    project = _get_owned_project(db, project_id, current_user)
+    paper = _get_owned_paper(db, project_id, paper_id, current_user, load_chunks=False)
+    try:
+        with heavy_operation_guard(f"vision_process:{paper_id}"):
+            process_paper_vision_from_db(db, project, paper, force=force)
+            return _paper_to_summary(db, paper)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+
+def _reprocess_one_paper(db: Session, project: Project, paper: Paper) -> PaperReprocessItemResponse:
+    """Rebuild chunks from stored text/disk, run Vision if stored, extract structured fields, and update state."""
+    try:
+        chunks_created = reprocess_paper(db, project, paper)
+    except ValueError as exc:
+        return PaperReprocessItemResponse(
+            paper_id=paper.id,
+            paper_title=paper.title,
+            ingestion_status=paper.ingestion_status,
+            ingestion_error=paper.ingestion_error or str(exc),
+            extraction_status=paper.extraction_status,
+            extraction_error=paper.extraction_error,
+            vision_status=paper.vision_status,
+            chunks_created=0,
+            message=str(exc),
+        )
+
+    if settings.VISION_ENABLED and (paper.images_count or 0) > 0:
+        try:
+            chunks_created += process_paper_vision_from_db(db, project, paper)
+        except Exception:
+            pass
+
+    try:
+        ext_res = extract_paper_structured(db, paper, force=True)
+        return PaperReprocessItemResponse(
+            paper_id=paper.id,
+            paper_title=paper.title,
+            ingestion_status=paper.ingestion_status,
+            ingestion_error=paper.ingestion_error,
+            extraction_status=ext_res.extraction_status,
+            extraction_error=ext_res.extraction_error,
+            vision_status=paper.vision_status,
+            chunks_created=chunks_created,
+            message=f"Re-processed {chunks_created} chunks and extracted metadata.",
+        )
+    except Exception as exc:
+        return PaperReprocessItemResponse(
+            paper_id=paper.id,
+            paper_title=paper.title,
+            ingestion_status=paper.ingestion_status,
+            ingestion_error=paper.ingestion_error,
+            extraction_status=paper.extraction_status,
+            extraction_error=paper.extraction_error or str(exc),
+            vision_status=paper.vision_status,
+            chunks_created=chunks_created,
+            message=f"Rebuilt {chunks_created} chunks; extraction failed: {paper.extraction_error or exc}",
+        )
+
+
+@app.post(
+    "/api/projects/{project_id}/papers/{paper_id}/reprocess",
+    response_model=PaperReprocessItemResponse,
+    tags=["Papers"],
+)
+def reprocess_single_paper(
+    project_id: int,
+    paper_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Rebuild chunks from stored text (or disk PDF), run extraction, and rebuild graph/gaps."""
+    project = _get_owned_project(db, project_id, current_user)
+    paper = _get_owned_paper(db, project_id, paper_id, current_user, load_chunks=False)
+    try:
+        with heavy_operation_guard(f"reprocess_paper:{paper_id}"):
+            res = _reprocess_one_paper(db, project, paper)
+            if res.ingestion_status == "failed" and res.chunks_created == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=res.ingestion_error or res.message,
+                )
+            if res.extraction_status == "done":
+                _rebuild_project_derived_data(db, project_id)
+            return res
+    except TimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+
+@app.post(
+    "/api/projects/{project_id}/reprocess-all",
+    response_model=List[PaperReprocessItemResponse],
+    tags=["Papers"],
+)
+def reprocess_all_papers(
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Sequentially re-process all papers in a workspace and rebuild graph/gaps."""
+    project = _get_owned_project(db, project_id, current_user)
+    papers = (
+        db.query(Paper)
+        .options(joinedload(Paper.extraction))
+        .filter(Paper.project_id == project_id)
+        .order_by(Paper.id.asc())
+        .all()
+    )
+    try:
+        with heavy_operation_guard(f"reprocess_all:proj_{project_id}"):
+            results: List[PaperReprocessItemResponse] = []
+            for idx, paper in enumerate(papers):
+                if idx > 0:
+                    time.sleep(1.5)
+                results.append(_reprocess_one_paper(db, project, paper))
+                trim_memory()
+            if any(item.extraction_status == "done" for item in results):
+                _rebuild_project_derived_data(db, project_id)
+            return results
+    except TimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+
 # ============================================================================
 # Feature 5: Comparison Matrix
 # ============================================================================
@@ -1012,14 +1157,16 @@ def get_chunk_image(
     current_user: User = Depends(get_image_user),
     db: Session = Depends(get_db),
 ):
-    """Serve the saved figure/table/scanned PNG for a chunk."""
+    """Serve the saved figure/table/scanned image from PostgreSQL bytes or disk fallback."""
     _get_owned_project(db, project_id, current_user)
     chunk = db.query(Chunk).filter(Chunk.id == chunk_id, Chunk.project_id == project_id).first()
-    if chunk is None or not chunk.image_path:
+    if chunk is None or (not chunk.image_data and not chunk.image_path):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chunk image not found")
+    if chunk.image_data:
+        return Response(content=chunk.image_data, media_type=chunk.image_mime_type or "image/png")
     img_path = Path(chunk.image_path)
     if not img_path.exists():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image file missing on disk")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image missing from storage")
     return FileResponse(path=str(img_path))
 
 
@@ -1030,7 +1177,7 @@ def get_vision_upload_image(
     current_user: User = Depends(get_image_user),
     db: Session = Depends(get_db),
 ):
-    """Serve a user-uploaded workspace image."""
+    """Serve a user-uploaded workspace image from PostgreSQL bytes or disk fallback."""
     _get_owned_project(db, project_id, current_user)
     upload_row = (
         db.query(VisionUpload)
@@ -1039,9 +1186,11 @@ def get_vision_upload_image(
     )
     if upload_row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Uploaded image not found")
+    if upload_row.image_data:
+        return Response(content=upload_row.image_data, media_type=upload_row.image_mime_type or "image/png")
     img_path = Path(upload_row.image_path)
     if not img_path.exists():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Uploaded image file missing on disk")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Uploaded image missing from storage")
     return FileResponse(path=str(img_path))
 
 

@@ -59,17 +59,25 @@ def _extract_relevant_page_sections(page_text: str) -> str:
 
 
 def _build_page_annotated_text(db: Session, paper: Paper, max_chars: int = 24000) -> str:
-    """Build compact [Page X] text focusing on abstract, methods, experiments, results, limitations, and conclusions."""
+    """Build compact [Page X] text from DB-stored pages (no disk dependency), focusing on key sections."""
     by_page_text: dict[int, list[str]] = defaultdict(list)
 
-    pdf_path = Path(paper.file_path)
-    if pdf_path.exists():
-        try:
-            _, pages = extract_pdf_pages(pdf_path, paper.filename)
-            for p in pages:
-                by_page_text[p.page_number].append(p.text)
-        except Exception:
-            pass
+    if paper.pages_json:
+        for item in paper.pages_json:
+            if isinstance(item, dict) and item.get("text"):
+                by_page_text[int(item.get("page_number") or 1)].append(str(item["text"]))
+    elif paper.full_text:
+        by_page_text[1].append(paper.full_text)
+
+    if not by_page_text:
+        pdf_path = Path(paper.file_path) if paper.file_path else None
+        if pdf_path is not None and pdf_path.exists():
+            try:
+                _, pages = extract_pdf_pages(pdf_path, paper.filename)
+                for p in pages:
+                    by_page_text[p.page_number].append(p.text)
+            except Exception:
+                pass
 
     chunks = (
         db.query(Chunk.page_number, Chunk.chunk_type, Chunk.content)

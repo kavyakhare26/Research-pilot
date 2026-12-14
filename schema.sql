@@ -31,8 +31,12 @@ CREATE TABLE IF NOT EXISTS papers (
     page_count INTEGER NOT NULL DEFAULT 0,
     paper_type VARCHAR(32) NOT NULL DEFAULT 'empirical' CHECK (paper_type IN ('empirical', 'benchmark', 'review', 'theory')),
     status VARCHAR(50) NOT NULL DEFAULT 'uploaded',
+    ingestion_status VARCHAR(32) NOT NULL DEFAULT 'uploaded',
+    ingestion_error TEXT,
     extraction_status VARCHAR(32) NOT NULL DEFAULT 'uploaded',
     extraction_error TEXT,
+    pages_json JSONB,
+    full_text TEXT,
     vision_status VARCHAR(255),
     images_count INTEGER NOT NULL DEFAULT 0,
     scanned_pages_count INTEGER NOT NULL DEFAULT 0,
@@ -60,6 +64,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     chroma_id VARCHAR(255) NOT NULL UNIQUE,
     chunk_type VARCHAR(32) NOT NULL DEFAULT 'text',
     image_path TEXT,
+    image_mime_type VARCHAR(64),
+    image_data BYTEA,
     vision_json JSONB,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -192,6 +198,8 @@ CREATE TABLE IF NOT EXISTS vision_uploads (
     title VARCHAR(500) NOT NULL,
     filename VARCHAR(500) NOT NULL,
     image_path TEXT NOT NULL,
+    image_mime_type VARCHAR(64),
+    image_data BYTEA,
     image_type VARCHAR(32) NOT NULL DEFAULT 'figure',
     description TEXT,
     vision_json JSONB,
@@ -202,14 +210,40 @@ CREATE TABLE IF NOT EXISTS vision_uploads (
 
 CREATE INDEX IF NOT EXISTS idx_vision_uploads_project_id ON vision_uploads(project_id);
 
+CREATE TABLE IF NOT EXISTS paper_images (
+    id SERIAL PRIMARY KEY,
+    paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    page_number INTEGER NOT NULL,
+    image_type VARCHAR(32) NOT NULL DEFAULT 'figure',
+    source_kind VARCHAR(32) NOT NULL DEFAULT 'page_render',
+    image_path TEXT,
+    mime_type VARCHAR(64) NOT NULL DEFAULT 'image/png',
+    image_data BYTEA NOT NULL,
+    vision_status VARCHAR(32) NOT NULL DEFAULT 'pending',
+    vision_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_paper_images_paper_id ON paper_images(paper_id);
+CREATE INDEX IF NOT EXISTS idx_paper_images_project_id ON paper_images(project_id);
+
 -- Idempotent column upgrades for existing databases
 ALTER TABLE papers ADD COLUMN IF NOT EXISTS paper_type VARCHAR(32) NOT NULL DEFAULT 'empirical';
+ALTER TABLE papers ADD COLUMN IF NOT EXISTS ingestion_status VARCHAR(32) NOT NULL DEFAULT 'uploaded';
+ALTER TABLE papers ADD COLUMN IF NOT EXISTS ingestion_error TEXT;
+ALTER TABLE papers ADD COLUMN IF NOT EXISTS pages_json JSONB;
+ALTER TABLE papers ADD COLUMN IF NOT EXISTS full_text TEXT;
 ALTER TABLE papers ADD COLUMN IF NOT EXISTS vision_status VARCHAR(255);
 ALTER TABLE papers ADD COLUMN IF NOT EXISTS images_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE papers ADD COLUMN IF NOT EXISTS scanned_pages_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE chunks ADD COLUMN IF NOT EXISTS chunk_type VARCHAR(32) NOT NULL DEFAULT 'text';
 ALTER TABLE chunks ADD COLUMN IF NOT EXISTS image_path TEXT;
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS image_mime_type VARCHAR(64);
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS image_data BYTEA;
 ALTER TABLE chunks ADD COLUMN IF NOT EXISTS vision_json JSONB;
+ALTER TABLE vision_uploads ADD COLUMN IF NOT EXISTS image_mime_type VARCHAR(64);
+ALTER TABLE vision_uploads ADD COLUMN IF NOT EXISTS image_data BYTEA;
 ALTER TABLE extractions ADD COLUMN IF NOT EXISTS paper_type VARCHAR(32) NOT NULL DEFAULT 'empirical';
 ALTER TABLE metrics ADD COLUMN IF NOT EXISTS source_type VARCHAR(32) NOT NULL DEFAULT 'text';
 ALTER TABLE claims ADD COLUMN IF NOT EXISTS method VARCHAR(500);

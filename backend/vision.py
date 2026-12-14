@@ -151,8 +151,8 @@ def list_workspace_vision(db: Session, project: Project) -> VisionWorkspaceRespo
         db.query(Chunk)
         .filter(
             Chunk.project_id == project.id,
-            Chunk.image_path.isnot(None),
             Chunk.chunk_type.in_(["figure", "table"]),
+            (Chunk.image_data.isnot(None)) | (Chunk.image_path.isnot(None)),
         )
         .order_by(Chunk.paper_id.asc(), Chunk.page_number.asc(), Chunk.chunk_index.asc())
         .all()
@@ -217,18 +217,18 @@ def list_workspace_vision(db: Session, project: Project) -> VisionWorkspaceRespo
 
 
 def rerun_vision_chunk(db: Session, project: Project, chunk_id: int) -> VisionGalleryItem:
-    """Re-run Gemini Vision on a single chunk's image (bypassing cache) and update PostgreSQL + Chroma."""
+    """Re-run Gemini Vision on a single chunk's image (DB bytes or disk path) and update PostgreSQL + Chroma."""
     chunk = (
         db.query(Chunk)
         .filter(Chunk.id == chunk_id, Chunk.project_id == project.id)
         .first()
     )
-    if chunk is None or not chunk.image_path:
-        raise ValueError("Vision chunk or image path not found.")
+    if chunk is None or (not chunk.image_data and not chunk.image_path):
+        raise ValueError("Vision chunk or image data not found.")
 
-    img_path = Path(chunk.image_path)
-    if not img_path.exists():
-        raise ValueError(f"Image file not found on disk: {img_path.name}")
+    img_path = Path(chunk.image_path) if chunk.image_path else None
+    if not chunk.image_data and (img_path is None or not img_path.exists()):
+        raise ValueError("Image data missing from both PostgreSQL and disk.")
 
     paper = db.get(Paper, chunk.paper_id)
     if paper is None:
@@ -237,6 +237,8 @@ def rerun_vision_chunk(db: Session, project: Project, chunk_id: int) -> VisionGa
     analysis, _ = cached_analyze_image(
         db,
         image_path=img_path,
+        image_bytes=chunk.image_data,
+        mime_type=chunk.image_mime_type,
         image_type=chunk.chunk_type if chunk.chunk_type in {"figure", "table"} else "figure",
         force=True,
     )
@@ -393,14 +395,14 @@ def upload_workspace_vision_image(
     safe_name = Path(filename or "image.png").name
     dest_path = upload_dir / f"{uuid.uuid4().hex[:10]}_{safe_name}"
     dest_path.write_bytes(image_bytes)
+    mime = _guess_image_mime_type(dest_path)
 
-    analysis, _ = cached_analyze_image(db, image_path=dest_path, image_type="figure")
+    analysis, _ = cached_analyze_image(db, image_path=dest_path, image_bytes=image_bytes, mime_type=mime, image_type="figure")
     img_type = _infer_display_type(analysis.get("type", "figure"), analysis)
 
     answer_text = None
     clean_q = (question or "").strip()
     if clean_q:
-        mime = _guess_image_mime_type(dest_path)
         answer_text, _ = cached_ask_image(
             db,
             image_bytes=image_bytes,
@@ -414,6 +416,8 @@ def upload_workspace_vision_image(
         title=item_title[:500],
         filename=safe_name[:500],
         image_path=str(dest_path),
+        image_mime_type=mime,
+        image_data=image_bytes,
         image_type=img_type,
         description=str(analysis.get("description") or ""),
         vision_json=analysis,
@@ -444,13 +448,17 @@ def ask_about_image(
 
     if chunk_id is not None:
         chunk = db.query(Chunk).filter(Chunk.id == chunk_id, Chunk.project_id == project.id).first()
-        if chunk is None or not chunk.image_path:
+        if chunk is None or (not chunk.image_data and not chunk.image_path):
             raise ValueError("Selected figure/table chunk image not found.")
-        img_path = Path(chunk.image_path)
-        if not img_path.exists():
-            raise ValueError("Image file missing from disk.")
-        resolved_bytes = img_path.read_bytes()
-        resolved_mime = _guess_image_mime_type(img_path)
+        if chunk.image_data:
+            resolved_bytes = chunk.image_data
+            resolved_mime = chunk.image_mime_type or "image/png"
+        else:
+            img_path = Path(chunk.image_path)
+            if not img_path.exists():
+                raise ValueError("Image data missing from storage.")
+            resolved_bytes = img_path.read_bytes()
+            resolved_mime = _guess_image_mime_type(img_path)
         paper = db.get(Paper, chunk.paper_id)
         paper_title = paper.title if paper else "Paper"
         source_label = f"{paper_title}, p. {chunk.page_number}"
@@ -465,11 +473,15 @@ def ask_about_image(
         up = db.query(VisionUpload).filter(VisionUpload.id == upload_id, VisionUpload.project_id == project.id).first()
         if up is None:
             raise ValueError("Uploaded workspace image not found.")
-        img_path = Path(up.image_path)
-        if not img_path.exists():
-            raise ValueError("Image file missing from disk.")
-        resolved_bytes = img_path.read_bytes()
-        resolved_mime = _guess_image_mime_type(img_path)
+        if up.image_data:
+            resolved_bytes = up.image_data
+            resolved_mime = up.image_mime_type or "image/png"
+        else:
+            img_path = Path(up.image_path)
+            if not img_path.exists():
+                raise ValueError("Uploaded image missing from storage.")
+            resolved_bytes = img_path.read_bytes()
+            resolved_mime = _guess_image_mime_type(img_path)
         source_label = up.title
         context_text = up.description or ""
     else:

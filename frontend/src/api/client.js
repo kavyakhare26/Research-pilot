@@ -255,6 +255,18 @@ export const papersApi = {
     apiRequest(`/api/projects/${projectId}/extract-all?force=${force}`, {
       method: "POST",
     }),
+  reprocess: (projectId, paperId) =>
+    apiRequest(`/api/projects/${projectId}/papers/${paperId}/reprocess`, {
+      method: "POST",
+    }),
+  reprocessAll: (projectId) =>
+    apiRequest(`/api/projects/${projectId}/reprocess-all`, {
+      method: "POST",
+    }),
+  processVision: (projectId, paperId, force = false) =>
+    apiRequest(`/api/projects/${projectId}/papers/${paperId}/vision/process?force=${force}`, {
+      method: "POST",
+    }),
 
   /**
    * Upload multiple PDFs via XHR so the UI receives real upload percentage updates.

@@ -12,6 +12,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    LargeBinary,
     String,
     Text,
     func,
@@ -64,8 +65,12 @@ class Paper(Base):
     page_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     paper_type: Mapped[str] = mapped_column(String(32), default="empirical", nullable=False)
     status: Mapped[str] = mapped_column(String(50), default="uploaded", nullable=False, index=True)
+    ingestion_status: Mapped[str] = mapped_column(String(32), default="uploaded", nullable=False, index=True)
+    ingestion_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     extraction_status: Mapped[str] = mapped_column(String(32), default="uploaded", nullable=False, index=True)
     extraction_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    pages_json: Mapped[Optional[List[Dict[str, Any]]]] = mapped_column(JSONB, nullable=True)
+    full_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     vision_status: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     images_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     scanned_pages_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -75,6 +80,7 @@ class Paper(Base):
 
     project: Mapped["Project"] = relationship(back_populates="papers")
     chunks: Mapped[List["Chunk"]] = relationship(back_populates="paper", cascade="all, delete-orphan")
+    paper_images: Mapped[List["PaperImage"]] = relationship(back_populates="paper", cascade="all, delete-orphan")
     extraction: Mapped[Optional["Extraction"]] = relationship(
         back_populates="paper", uselist=False, cascade="all, delete-orphan"
     )
@@ -96,6 +102,8 @@ class Chunk(Base):
     chroma_id: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
     chunk_type: Mapped[str] = mapped_column(String(32), default="text", nullable=False)
     image_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    image_mime_type: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    image_data: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True)
     vision_json: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
@@ -229,12 +237,33 @@ class VisionUpload(Base):
     title: Mapped[str] = mapped_column(String(500), nullable=False)
     filename: Mapped[str] = mapped_column(String(500), nullable=False)
     image_path: Mapped[str] = mapped_column(Text, nullable=False)
+    image_mime_type: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    image_data: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True)
     image_type: Mapped[str] = mapped_column(String(32), default="figure", nullable=False)
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     vision_json: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB, nullable=True)
     question: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     answer: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class PaperImage(Base):
+    __tablename__ = "paper_images"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    paper_id: Mapped[int] = mapped_column(ForeignKey("papers.id", ondelete="CASCADE"), nullable=False, index=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    page_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    image_type: Mapped[str] = mapped_column(String(32), default="figure", nullable=False)
+    source_kind: Mapped[str] = mapped_column(String(32), default="page_render", nullable=False)
+    image_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    mime_type: Mapped[str] = mapped_column(String(64), default="image/png", nullable=False)
+    image_data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    vision_status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    vision_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    paper: Mapped["Paper"] = relationship(back_populates="paper_images")
 
 
 # ============================================================================
@@ -295,6 +324,8 @@ class PaperSummaryResponse(BaseModel):
     page_count: int
     paper_type: str = "empirical"
     status: str
+    ingestion_status: str = "uploaded"
+    ingestion_error: Optional[str] = None
     extraction_status: str = "uploaded"
     extraction_error: Optional[str] = None
     vision_status: Optional[str] = None
@@ -328,6 +359,18 @@ class PaperDetailResponse(PaperSummaryResponse):
 class PaperUploadItemResponse(BaseModel):
     paper: PaperSummaryResponse
     chunks_created: int
+    message: str
+
+
+class PaperReprocessItemResponse(BaseModel):
+    paper_id: int
+    paper_title: str
+    ingestion_status: str
+    ingestion_error: Optional[str] = None
+    extraction_status: str = "uploaded"
+    extraction_error: Optional[str] = None
+    vision_status: Optional[str] = None
+    chunks_created: int = 0
     message: str
 
 

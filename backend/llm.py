@@ -424,26 +424,32 @@ def _safe_parse_vision_json(raw_text: str, default_type: str = "figure") -> Dict
 def cached_analyze_image(
     db: Session,
     *,
-    image_path: Path,
+    image_path: Optional[Path] = None,
+    image_bytes: Optional[bytes] = None,
+    mime_type: Optional[str] = None,
     image_type: str = "figure",
     purpose: str = "vision_extract_v1",
     prompt: Optional[str] = None,
     temperature: float = 0.0,
     force: bool = False,
 ) -> Tuple[Dict[str, Any], bool]:
-    """Send an image to Gemini Vision, cache by image SHA-256 hash, retry on rate limits, and handle invalid JSON."""
-    img_file = Path(image_path)
-    if not img_file.exists():
-        return _empty_vision_result(image_type), False
-
-    image_bytes = img_file.read_bytes()
-    if not image_bytes:
+    """Analyze image bytes (or disk path) with Gemini Vision, caching by SHA-256 hash and retrying on 429."""
+    img_label = Path(image_path).name if image_path else "db_image"
+    resolved_bytes = image_bytes
+    resolved_mime = mime_type
+    if not resolved_bytes and image_path is not None:
+        img_file = Path(image_path)
+        if not img_file.exists():
+            raise FileNotFoundError(f"Missing image file: {img_file.name}")
+        resolved_bytes = img_file.read_bytes()
+        resolved_mime = resolved_mime or _guess_image_mime_type(img_file)
+    if not resolved_bytes:
         return _empty_vision_result(image_type), False
 
     settings = get_settings()
     model = settings.GEMINI_MODEL
     active_prompt = prompt or DEFAULT_VISION_PROMPT
-    image_hash = hashlib.sha256(image_bytes).hexdigest()
+    image_hash = hashlib.sha256(resolved_bytes).hexdigest()
 
     cache_raw = json.dumps(
         {
@@ -462,11 +468,14 @@ def cached_analyze_image(
         return _safe_parse_vision_json(existing.response_text, default_type=image_type), True
 
     client = _get_genai_client()
-    mime_type = _guess_image_mime_type(img_file)
     from backend.ingest import compress_image_bytes
 
-    send_bytes, send_mime = compress_image_bytes(image_bytes, mime_type=mime_type, max_dim=settings.MAX_IMAGE_DIMENSION)
-    del image_bytes
+    send_bytes, send_mime = compress_image_bytes(
+        resolved_bytes,
+        mime_type=resolved_mime or "image/png",
+        max_dim=settings.MAX_IMAGE_DIMENSION,
+    )
+    del resolved_bytes
     image_part = types.Part.from_bytes(data=send_bytes, mime_type=send_mime)
     del send_bytes
     config = types.GenerateContentConfig(
@@ -474,10 +483,11 @@ def cached_analyze_image(
         response_mime_type="application/json",
     )
 
-    max_attempts = 5
+    max_retries = 3
     active_model = model
     raw_text = ""
-    for attempt in range(1, max_attempts + 1):
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, max_retries + 2):
         try:
             response = client.models.generate_content(
                 model=active_model,
@@ -486,36 +496,42 @@ def cached_analyze_image(
             )
             raw_text = (response.text or "").strip()
             if raw_text:
+                logger.info("[llm] vision response received label=%s model=%s", img_label, active_model)
                 break
-            logger.warning("Gemini Vision returned empty text on attempt %d/%d for %s", attempt, max_attempts, img_file.name)
+            logger.warning("Gemini Vision returned empty text on attempt %d/%d for %s", attempt, max_retries + 1, img_label)
         except Exception as exc:
+            last_exc = exc
             err_msg = str(exc).lower()
             if ("404" in err_msg or "not_found" in err_msg) and active_model != "gemini-3.5-flash-lite":
                 logger.warning("Vision model '%s' returned 404; falling back to 'gemini-3.5-flash-lite'.", active_model)
                 active_model = "gemini-3.5-flash-lite"
                 continue
-            is_retryable = any(
-                tok in err_msg for tok in ("429", "rate", "quota", "resource_exhausted", "503", "unavailable", "timeout")
-            )
-            if attempt < max_attempts and is_retryable:
-                delay = 2 ** attempt  # 2s, 4s, 8s backoff on rate limits
+            is_quota = _is_quota_or_rate_error(exc)
+            is_transient = any(tok in err_msg for tok in ("503", "unavailable", "timeout", "timed out"))
+            if attempt <= max_retries and (is_quota or is_transient):
+                retry_after = _extract_retry_after_seconds(exc)
+                delay = retry_after if retry_after is not None else float(2 ** attempt)
                 logger.warning(
-                    "Gemini Vision rate-limit/transient error on attempt %d/%d for %s: %s. Retrying in %ds.",
+                    "Gemini Vision %s on attempt %d/%d for %s. Retrying in %.1fs.",
+                    "quota/429" if is_quota else "transient error",
                     attempt,
-                    max_attempts,
-                    img_file.name,
-                    exc,
+                    max_retries,
+                    img_label,
                     delay,
                 )
                 time.sleep(delay)
                 continue
-            logger.warning("Gemini Vision call failed for %s: %s", img_file.name, exc)
-            return _empty_vision_result(image_type), False
+            if is_quota:
+                raise LLMQuotaExceededError("API quota exceeded") from exc
+            logger.warning("Gemini Vision call failed for %s: %s", img_label, exc)
+            raise RuntimeError(f"Vision API error: {exc}") from exc
 
-        if attempt < max_attempts:
+        if attempt <= max_retries:
             time.sleep(1.5)
 
     if not raw_text:
+        if last_exc and _is_quota_or_rate_error(last_exc):
+            raise LLMQuotaExceededError("API quota exceeded") from last_exc
         return _empty_vision_result(image_type), False
 
     parsed = _safe_parse_vision_json(raw_text, default_type=image_type)
@@ -585,11 +601,19 @@ SCANNED_PAGE_OCR_PROMPT = (
 )
 
 
-def cached_ocr_scanned_page(db: Session, *, image_path: Path) -> Tuple[str, bool]:
+def cached_ocr_scanned_page(
+    db: Session,
+    *,
+    image_path: Optional[Path] = None,
+    image_bytes: Optional[bytes] = None,
+    mime_type: Optional[str] = None,
+) -> Tuple[str, bool]:
     """Read text from a rendered scanned PDF page using Gemini Vision (cached by image hash)."""
     analysis, was_cached = cached_analyze_image(
         db,
         image_path=image_path,
+        image_bytes=image_bytes,
+        mime_type=mime_type,
         image_type="scanned_page",
         purpose="vision_ocr_v1",
         prompt=SCANNED_PAGE_OCR_PROMPT,

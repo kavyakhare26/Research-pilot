@@ -18,6 +18,8 @@ export default function UploadPage() {
   const [uploadProgress, setUploadProgress] = useState(0);
   const [extractingId, setExtractingId] = useState(null);
   const [extractingAll, setExtractingAll] = useState(false);
+  const [reprocessingId, setReprocessingId] = useState(null);
+  const [reprocessingAll, setReprocessingAll] = useState(false);
   const [deletingId, setDeletingId] = useState(null);
   const [statusMessage, setStatusMessage] = useState("");
   const [error, setError] = useState("");
@@ -169,6 +171,97 @@ export default function UploadPage() {
     }
   };
 
+  const handleReprocessPaper = async (paper) => {
+    setReprocessingId(paper.id);
+    setError("");
+    setStatusMessage("");
+    try {
+      const res = await papersApi.reprocess(projectId, paper.id);
+      if (res.extraction_status === "done") {
+        setStatusMessage(
+          `Re-processed "${res.paper_title}" (${res.chunks_created} chunks) and extracted metadata.`
+        );
+      } else {
+        setStatusMessage(`Rebuilt ${res.chunks_created} chunks for "${res.paper_title}".`);
+        if (res.extraction_error) setError(res.extraction_error);
+      }
+      await loadPapers();
+    } catch (err) {
+      await loadPapers();
+      setError(err.message || "Re-process failed");
+    } finally {
+      setReprocessingId(null);
+    }
+  };
+
+  const handleReprocessAll = async () => {
+    setReprocessingAll(true);
+    setError("");
+    setStatusMessage("");
+    try {
+      const results = await papersApi.reprocessAll(projectId);
+      const readyCount = results.filter((r) => r.ingestion_status === "ready").length;
+      const failItem = results.find((r) => r.ingestion_error || r.extraction_error);
+      setStatusMessage(`Re-processed ${readyCount}/${results.length} paper(s).`);
+      if (failItem) {
+        setError(failItem.ingestion_error || failItem.extraction_error);
+      }
+      await loadPapers();
+    } catch (err) {
+      await loadPapers();
+      setError(err.message || "Batch re-process failed");
+    } finally {
+      setReprocessingAll(false);
+    }
+  };
+
+  // Smart retry: retry only the stage that failed (ingestion -> vision -> extraction)
+  const handleSmartRetry = async (paper) => {
+    const ingFailed = paper.ingestion_status === "failed" || (paper.chunk_count || 0) === 0;
+    const visFailed = paper.vision_status && paper.vision_status.startsWith("failed");
+    const extState = getPaperExtractionState(paper);
+
+    if (ingFailed) {
+      await handleReprocessPaper(paper);
+      return;
+    }
+
+    if (visFailed && extState !== "done") {
+      setExtractingId(paper.id);
+      setError("");
+      setStatusMessage("");
+      try {
+        await papersApi.processVision(projectId, paper.id, true);
+        await papersApi.extract(projectId, paper.id, true);
+        setStatusMessage(`Retried Vision & Extraction for "${paper.title}".`);
+      } catch (err) {
+        setError(err.message || "Retry failed");
+      } finally {
+        setExtractingId(null);
+        await loadPapers();
+      }
+      return;
+    }
+
+    if (visFailed) {
+      setExtractingId(paper.id);
+      setError("");
+      setStatusMessage("");
+      try {
+        await papersApi.processVision(projectId, paper.id, true);
+        setStatusMessage(`Retried Vision for "${paper.title}".`);
+      } catch (err) {
+        setError(err.message || "Vision retry failed");
+      } finally {
+        setExtractingId(null);
+        await loadPapers();
+      }
+      return;
+    }
+
+    await handleExtractSingle(paper.id, extState === "done");
+  };
+
   const handleDelete = async (paper) => {
     if (!window.confirm(`Delete "${paper.title}" and its chunks/vectors?`)) return;
     setDeletingId(paper.id);
@@ -192,14 +285,24 @@ export default function UploadPage() {
             Parse multi-PDF uploads with PyMuPDF, chunk (~500 tokens), embed into Chroma, and run Pydantic extraction.
           </p>
         </div>
-        <button
-          onClick={handleExtractAll}
-          disabled={extractingAll || papers.length === 0}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-semibold transition"
-        >
-          {extractingAll ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-          <span>Extract All Papers</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={handleReprocessAll}
+            disabled={reprocessingAll || extractingAll || papers.length === 0}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-sm font-semibold transition"
+          >
+            {reprocessingAll ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+            <span>Re-process all papers</span>
+          </button>
+          <button
+            onClick={handleExtractAll}
+            disabled={extractingAll || reprocessingAll || papers.length === 0}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-semibold transition"
+          >
+            {extractingAll ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+            <span>Extract All Papers</span>
+          </button>
+        </div>
       </div>
 
       {error && <ErrorBanner message={error} onDismiss={() => setError("")} />}
@@ -273,6 +376,9 @@ export default function UploadPage() {
           <div className="divide-y divide-slate-100">
             {papers.map((paper) => {
               const extState = getPaperExtractionState(paper);
+              const ingStatus = paper.ingestion_status || ((paper.chunk_count || 0) > 0 ? "ready" : "failed");
+              const visFailed = Boolean(paper.vision_status && paper.vision_status.startsWith("failed"));
+              const anyFailed = ingStatus === "failed" || extState === "failed" || visFailed;
               const badgeLabel =
                 extState === "done"
                   ? "Done"
@@ -294,9 +400,19 @@ export default function UploadPage() {
                       {paper.images_count > 0 ? ` • ${paper.images_count} images` : ""}
                       {paper.scanned_pages_count > 0 ? ` • ${paper.scanned_pages_count} scanned` : ""}
                     </div>
+                    {paper.ingestion_error && (
+                      <div className="text-xs text-red-600 font-medium mt-1">
+                        Ingestion: {paper.ingestion_error}
+                      </div>
+                    )}
                     {extState === "failed" && paper.extraction_error && (
                       <div className="text-xs text-red-600 font-medium mt-1">
-                        {paper.extraction_error}
+                        Extraction: {paper.extraction_error}
+                      </div>
+                    )}
+                    {visFailed && (
+                      <div className="text-xs text-amber-700 font-medium mt-1">
+                        Vision: {paper.vision_status}
                       </div>
                     )}
                   </div>
@@ -306,12 +422,26 @@ export default function UploadPage() {
                   <span className="px-2.5 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-700 capitalize">
                     {paper.paper_type}
                   </span>
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-xs font-medium ${
+                      ingStatus === "ready"
+                        ? "bg-teal-50 text-teal-700"
+                        : ingStatus === "failed"
+                        ? "bg-red-50 text-red-700"
+                        : "bg-blue-50 text-blue-700"
+                    }`}
+                    title={paper.ingestion_error || `Ingestion: ${ingStatus}`}
+                  >
+                    ingest: {ingStatus}
+                  </span>
                   {paper.vision_status && paper.vision_status !== "deferred" && (
                     <span
                       className={`px-2.5 py-1 rounded-full text-xs font-medium ${
                         paper.vision_status.startsWith("completed")
                           ? "bg-indigo-50 text-indigo-700"
-                          : paper.vision_status.includes("no readable") || paper.vision_status.includes("disabled")
+                          : visFailed
+                          ? "bg-red-50 text-red-700"
+                          : paper.vision_status.includes("no readable") || paper.vision_status.includes("disabled") || paper.vision_status === "pending"
                           ? "bg-amber-50 text-amber-700"
                           : "bg-slate-100 text-slate-600"
                       }`}
@@ -334,17 +464,31 @@ export default function UploadPage() {
                   </span>
 
                   <button
-                    onClick={() => handleExtractSingle(paper.id, extState === "done")}
-                    disabled={extState === "processing" || uploading}
+                    onClick={() => handleReprocessPaper(paper)}
+                    disabled={reprocessingId === paper.id || reprocessingAll || uploading}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-xs font-medium text-slate-700 disabled:opacity-50 transition"
+                    title="Rebuild chunks from stored text and re-run extraction"
+                  >
+                    {reprocessingId === paper.id ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>{reprocessingId === paper.id ? "Re-processing..." : "Re-process paper"}</span>
+                  </button>
+
+                  <button
+                    onClick={() => handleSmartRetry(paper)}
+                    disabled={extState === "processing" || reprocessingId === paper.id || uploading}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium disabled:opacity-50 transition ${
-                      extState === "failed"
+                      anyFailed
                         ? "border-red-300 text-red-700 hover:bg-red-50"
                         : "border-slate-300 text-slate-700 hover:bg-slate-50"
                     }`}
                   >
                     {extState === "processing" ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : extState === "done" || extState === "failed" ? (
+                    ) : extState === "done" || anyFailed ? (
                       <RefreshCw className="w-3.5 h-3.5" />
                     ) : (
                       <Sparkles className="w-3.5 h-3.5 text-brand-600" />
@@ -352,7 +496,7 @@ export default function UploadPage() {
                     <span>
                       {extState === "processing"
                         ? "Extracting..."
-                        : extState === "failed"
+                        : anyFailed
                         ? "Retry extraction"
                         : extState === "done"
                         ? "Re-run extraction"
