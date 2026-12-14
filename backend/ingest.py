@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from backend.config import get_settings
 from backend.llm import LLMConfigurationError, LLMQuotaExceededError, cached_analyze_image, cached_ocr_scanned_page
-from backend.memory import memory_trace, trim_memory
+from backend.memory import get_memory_mb, memory_trace, trim_memory
 from backend.models import Chunk, Paper, PaperImage, Project
 
 if TYPE_CHECKING:
@@ -801,6 +801,8 @@ def build_chunks_and_embed_from_stored_text(
         db.commit()
         db.refresh(paper)
         logger.info("[ingest] chunks saved paper_id=%d chunks=%d", paper.id, chunk_total)
+        if get_memory_mb() > 360.0:
+            release_embedding_model()
         return chunk_total
 
     except Exception as exc:

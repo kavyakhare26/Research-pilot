@@ -13,6 +13,12 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch && \
     pip install --no-cache-dir -r requirements.txt
 
+ENV HF_HOME=/app/.hf_cache \
+    HF_HUB_DISABLE_TELEMETRY=1
+
+# Pre-cache default SentenceTransformer weights at image build time so the first upload never stalls downloading
+RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2', device='cpu')"
+
 COPY schema.sql seed.py ./
 COPY backend ./backend
 COPY eval ./eval
@@ -28,7 +34,6 @@ ENV PYTHONUNBUFFERED=1 \
     MKL_NUM_THREADS=1 \
     OPENBLAS_NUM_THREADS=1 \
     TOKENIZERS_PARALLELISM=false \
-    HF_HUB_DISABLE_TELEMETRY=1 \
     ANONYMIZED_TELEMETRY=False \
     CHROMA_PERSIST_DIR=/app/data/chroma \
     UPLOAD_DIR=/app/data/uploads \
