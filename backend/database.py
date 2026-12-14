@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Generator
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from backend.config import ROOT_DIR, get_settings
@@ -41,8 +41,27 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+def _ensure_paper_migrations(conn) -> None:
+    """Safely add extraction_status and extraction_error columns if missing without touching existing rows."""
+    inspector = inspect(conn)
+    if not inspector.has_table("papers"):
+        return
+    cols = {c["name"] for c in inspector.get_columns("papers")}
+    if "extraction_status" not in cols:
+        conn.execute(text("ALTER TABLE papers ADD COLUMN extraction_status VARCHAR(32) NOT NULL DEFAULT 'uploaded'"))
+    if "extraction_error" not in cols:
+        conn.execute(text("ALTER TABLE papers ADD COLUMN extraction_error TEXT"))
+    if inspector.has_table("extractions"):
+        conn.execute(
+            text(
+                "UPDATE papers SET extraction_status = 'done' "
+                "WHERE id IN (SELECT paper_id FROM extractions) AND extraction_status = 'uploaded'"
+            )
+        )
+
+
 def init_schema() -> None:
-    """Execute schema.sql idempotently so all tables and indexes exist."""
+    """Execute schema.sql idempotently and run safe column migrations so existing data is preserved."""
     schema_path = Path(ROOT_DIR) / "schema.sql"
     if not schema_path.exists():
         raise FileNotFoundError(f"schema.sql not found at {schema_path}")
@@ -50,3 +69,4 @@ def init_schema() -> None:
     sql_text = schema_path.read_text(encoding="utf-8")
     with engine.begin() as conn:
         conn.execute(text(sql_text))
+        _ensure_paper_migrations(conn)

@@ -62,26 +62,44 @@ export default function GraphPage() {
   const [edges, setEdges] = useState([]);
   const [selectedNode, setSelectedNode] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
+
+  const applyGraphResponse = (res) => {
+    setNodes(res.nodes || []);
+    setEdges(
+      (res.edges || []).map((e) => ({
+        ...e,
+        style: e.animated ? { stroke: "#7c3aed", strokeWidth: 2 } : { stroke: "#6366f1", strokeWidth: 1.5 },
+        labelStyle: { fontSize: 10, fill: "#334155", fontWeight: 600 },
+        labelBgStyle: { fill: "#ffffff", fillOpacity: 0.9 },
+      }))
+    );
+  };
 
   const loadGraph = async () => {
     setLoading(true);
     setError("");
     try {
       const res = await graphApi.get(projectId);
-      setNodes(res.nodes || []);
-      setEdges(
-        (res.edges || []).map((e) => ({
-          ...e,
-          style: e.animated ? { stroke: "#7c3aed", strokeWidth: 2 } : { stroke: "#6366f1", strokeWidth: 1.5 },
-          labelStyle: { fontSize: 10, fill: "#334155", fontWeight: 600 },
-          labelBgStyle: { fill: "#ffffff", fillOpacity: 0.9 },
-        }))
-      );
+      applyGraphResponse(res);
     } catch (err) {
       setError(err.message || "Failed to load paper relationship graph");
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleRefreshGraph = async () => {
+    setRefreshing(true);
+    setError("");
+    try {
+      const res = await graphApi.refresh(projectId);
+      applyGraphResponse(res);
+    } catch (err) {
+      setError(err.message || "Failed to refresh paper relationship graph");
+    } finally {
+      setRefreshing(false);
     }
   };
 
@@ -99,11 +117,12 @@ export default function GraphPage() {
           </p>
         </div>
         <button
-          onClick={loadGraph}
-          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 transition"
+          onClick={handleRefreshGraph}
+          disabled={refreshing || loading}
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-700 transition"
         >
-          <RefreshCw className="w-3.5 h-3.5" />
-          Refresh Graph
+          <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
+          {refreshing ? "Refreshing..." : "Refresh Graph"}
         </button>
       </div>
 

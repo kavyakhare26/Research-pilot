@@ -1,5 +1,6 @@
 """Paper relationship graph builder for React Flow (shared method/dataset/limitation -> gap nodes)."""
 
+import logging
 import re
 from itertools import combinations
 from typing import Any, Dict, List, Optional, Set
@@ -8,6 +9,8 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session, joinedload
 
 from backend.models import Gap, Paper
+
+logger = logging.getLogger(__name__)
 
 
 class GraphNode(BaseModel):
@@ -37,7 +40,15 @@ def _tokenize_field(raw: Optional[str]) -> Set[str]:
         return set()
     parts = re.split(r"[,;/]|\band\b", raw, flags=re.IGNORECASE)
     ignored = {"", "n/a", "n/a (review)", "none", "unknown", "na"}
-    return {p.strip().lower() for p in parts if len(p.strip()) >= 2 and p.strip().lower() not in ignored}
+    tokens: Set[str] = set()
+    for part in parts:
+        cleaned = re.sub(r"\s+", " ", part.strip().lower())
+        if len(cleaned) >= 2 and cleaned not in ignored:
+            tokens.add(cleaned)
+        no_parens = re.sub(r"\s*\([^)]*\)", "", cleaned).strip()
+        if len(no_parens) >= 2 and no_parens not in ignored:
+            tokens.add(no_parens)
+    return tokens
 
 
 def build_paper_graph(db: Session, project_id: int) -> PaperGraphResponse:
@@ -161,4 +172,5 @@ def build_paper_graph(db: Session, project_id: int) -> PaperGraphResponse:
                     )
                 )
 
+    logger.info("[graph] rebuilt project_id=%d nodes=%d edges=%d", project_id, len(nodes), len(edges))
     return PaperGraphResponse(project_id=project_id, nodes=nodes, edges=edges)

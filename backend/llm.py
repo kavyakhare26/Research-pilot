@@ -32,6 +32,10 @@ class LLMValidationError(RuntimeError):
     """Raised when Gemini output fails JSON parsing or Pydantic validation after retry."""
 
 
+class LLMQuotaExceededError(RuntimeError):
+    """Raised when Gemini returns 429 / quota exhaustion after bounded retries."""
+
+
 def _compute_cache_key(
     model: str,
     purpose: str,
@@ -81,6 +85,31 @@ def _strip_json_fences(raw_text: str) -> str:
     return cleaned
 
 
+def _extract_retry_after_seconds(exc: Exception) -> Optional[float]:
+    """Honor HTTP Retry-After headers or explicit retry hints from API 429 responses."""
+    resp = getattr(exc, "response", None)
+    headers = getattr(exc, "headers", None) or (getattr(resp, "headers", None) if resp is not None else None)
+    if headers:
+        raw = headers.get("retry-after") or headers.get("Retry-After")
+        if raw is not None:
+            try:
+                return min(60.0, max(1.0, float(str(raw).strip())))
+            except ValueError:
+                pass
+    match = re.search(r"retry(?:\s+after|\s+in)?\s*[:=]?\s*(\d+(?:\.\d+)?)\s*s", str(exc), flags=re.IGNORECASE)
+    if match:
+        try:
+            return min(60.0, max(1.0, float(match.group(1))))
+        except ValueError:
+            pass
+    return None
+
+
+def _is_quota_or_rate_error(exc: Exception) -> bool:
+    err_msg = str(exc).lower()
+    return any(tok in err_msg for tok in ("429", "rate", "quota", "resource_exhausted", "too many requests"))
+
+
 def cached_generate_text(
     db: Session,
     *,
@@ -104,6 +133,7 @@ def cached_generate_text(
 
     existing = db.get(LLMCache, cache_key)
     if existing is not None:
+        logger.info("[llm] cache hit purpose=%s model=%s", purpose, model)
         return existing.response_text, True
 
     try:
@@ -117,11 +147,11 @@ def cached_generate_text(
         system_instruction=system_instruction or None,
     )
 
-    max_attempts = 4
+    max_retries = 3
     last_exc: Optional[Exception] = None
     active_model = model
     text = ""
-    for attempt in range(1, max_attempts + 1):
+    for attempt in range(1, max_retries + 2):  # 1 initial call + up to 3 retries
         try:
             response = client.models.generate_content(
                 model=active_model,
@@ -130,6 +160,7 @@ def cached_generate_text(
             )
             text = (response.text or "").strip()
             if text:
+                logger.info("[llm] response received purpose=%s model=%s chars=%d", purpose, active_model, len(text))
                 break
             last_exc = RuntimeError(f"Gemini returned an empty response for purpose={purpose}")
         except Exception as exc:
@@ -139,28 +170,33 @@ def cached_generate_text(
                 logger.warning("Model '%s' returned 404; falling back to 'gemini-3.5-flash-lite'.", active_model)
                 active_model = "gemini-3.5-flash-lite"
                 continue
-            is_retryable = any(
-                tok in err_msg for tok in ("429", "rate", "quota", "resource_exhausted", "503", "unavailable", "timeout")
-            )
-            if attempt < max_attempts and is_retryable:
-                delay = 2 ** attempt  # 2s, 4s, 8s exponential backoff
+            is_quota = _is_quota_or_rate_error(exc)
+            is_transient = any(tok in err_msg for tok in ("503", "unavailable", "timeout", "timed out"))
+            if attempt <= max_retries and (is_quota or is_transient):
+                retry_after = _extract_retry_after_seconds(exc)
+                delay = retry_after if retry_after is not None else float(2 ** attempt)  # 2s, 4s, 8s
                 logger.warning(
-                    "Gemini transient/rate-limit error on attempt %d/%d for purpose=%s: %s. Retrying in %ds.",
+                    "[llm] retryable error (%s) retry=%d/%d purpose=%s delay=%.1fs",
+                    "quota/429" if is_quota else "transient",
                     attempt,
-                    max_attempts,
+                    max_retries,
                     purpose,
-                    exc,
                     delay,
                 )
                 time.sleep(delay)
                 continue
+            if is_quota:
+                logger.warning("[llm] API quota exceeded after retries for purpose=%s: %s", purpose, exc)
+                raise LLMQuotaExceededError("API quota exceeded") from exc
             logger.exception("Gemini API call failed for purpose=%s", purpose)
             raise RuntimeError(f"Gemini API request failed: {exc}") from exc
 
-        if attempt < max_attempts:
+        if attempt <= max_retries:
             time.sleep(1.5)
 
     if not text:
+        if last_exc and _is_quota_or_rate_error(last_exc):
+            raise LLMQuotaExceededError("API quota exceeded") from last_exc
         raise RuntimeError(str(last_exc or f"Gemini returned an empty response for purpose={purpose}"))
 
     cache_entry = LLMCache(
@@ -177,7 +213,13 @@ def cached_generate_text(
 
 def _parse_and_validate(raw_text: str, schema_cls: Type[T]) -> T:
     cleaned = _strip_json_fences(raw_text)
-    data = json.loads(cleaned)
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError:
+        obj_match = re.search(r"(\{.*\})", cleaned, flags=re.DOTALL)
+        if not obj_match:
+            raise
+        data = json.loads(obj_match.group(1))
     return schema_cls.model_validate(data)
 
 
@@ -605,6 +647,7 @@ def cached_ask_image(
 
     existing = db.get(LLMCache, cache_key)
     if existing is not None:
+        logger.info("[llm] cache hit purpose=%s model=%s", purpose, model)
         return existing.response_text, True
 
     client = _get_genai_client()

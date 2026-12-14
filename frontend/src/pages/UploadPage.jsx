@@ -14,6 +14,7 @@ export default function UploadPage() {
   const [selectedFiles, setSelectedFiles] = useState([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [pipelineStage, setPipelineStage] = useState(""); // "" | "uploading" | "extracting"
   const [uploadProgress, setUploadProgress] = useState(0);
   const [extractingId, setExtractingId] = useState(null);
   const [extractingAll, setExtractingAll] = useState(false);
@@ -23,18 +24,20 @@ export default function UploadPage() {
 
   const loadPapers = async () => {
     setLoading(true);
-    setError("");
     try {
       const data = await papersApi.list(projectId);
       setPapers(data);
+      return data;
     } catch (err) {
       setError(err.message || "Failed to load papers");
+      return null;
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
+    setError("");
     loadPapers();
   }, [projectId]);
 
@@ -44,23 +47,81 @@ export default function UploadPage() {
     setStatusMessage("");
   };
 
+  const getPaperExtractionState = (paper) => {
+    if (extractingId === paper.id || paper.extraction_status === "processing") return "processing";
+    if (paper.extraction_status === "done" || paper.has_extraction || paper.status === "extracted") return "done";
+    if (paper.extraction_status === "failed" || paper.status === "failed") return "failed";
+    return "uploaded";
+  };
+
   const handleUpload = async (e) => {
     e.preventDefault();
     if (!selectedFiles.length) return;
 
+    const filesToUpload = [...selectedFiles];
+    const priorIds = new Set(papers.map((p) => p.id));
     setUploading(true);
+    setPipelineStage("uploading");
     setUploadProgress(0);
     setError("");
     setStatusMessage("");
+
+    let uploadedItems = [];
     try {
-      const uploaded = await papersApi.upload(projectId, selectedFiles, (pct) => setUploadProgress(pct));
-      setStatusMessage(`Uploaded and ingested ${uploaded.length} PDF(s) into Chroma & PostgreSQL.`);
-      setSelectedFiles([]);
-      await loadPapers();
+      uploadedItems = await papersApi.upload(projectId, filesToUpload, (pct) => setUploadProgress(pct));
     } catch (err) {
-      setError(err.message || "PDF upload failed");
-    } finally {
-      setUploading(false);
+      // Check DB before showing a false upload error if the file actually finished saving before proxy/connection drop
+      const refreshed = await loadPapers();
+      const targetNames = new Set(filesToUpload.map((f) => f.name));
+      const newlySaved = (refreshed || []).filter((p) => !priorIds.has(p.id) && targetNames.has(p.filename));
+      if (newlySaved.length > 0 && (err?.kind === "network" || err?.kind === "server" || !err?.status)) {
+        uploadedItems = newlySaved.map((p) => ({ paper: p }));
+      } else {
+        setError(err.message || "PDF upload failed");
+        setUploading(false);
+        setPipelineStage("");
+        return;
+      }
+    }
+
+    setSelectedFiles([]);
+    await loadPapers();
+
+    // Run decoupled structured extraction sequentially so uploads never time out and status updates per paper
+    setPipelineStage("extracting");
+    let doneCount = 0;
+    let failedCount = 0;
+    let lastErrorMsg = "";
+    for (const item of uploadedItems) {
+      const pId = item.paper?.id;
+      if (!pId) continue;
+      setExtractingId(pId);
+      try {
+        await papersApi.extract(projectId, pId, false);
+        doneCount += 1;
+      } catch (err) {
+        failedCount += 1;
+        lastErrorMsg = err.message || "Structured extraction failed";
+      } finally {
+        setExtractingId(null);
+      }
+    }
+
+    await loadPapers();
+    setUploading(false);
+    setPipelineStage("");
+
+    if (failedCount === 0) {
+      setStatusMessage(
+        `Uploaded and extracted ${doneCount} PDF(s) — Comparison Matrix, Claims, and Paper Graph updated.`
+      );
+    } else {
+      setStatusMessage(
+        doneCount > 0
+          ? `Saved ${uploadedItems.length} PDF(s): ${doneCount} extracted, ${failedCount} failed (you can retry failed papers below).`
+          : `Saved ${uploadedItems.length} PDF(s) cleanly. Structured extraction did not complete — use Retry extraction below.`
+      );
+      setError(lastErrorMsg);
     }
   };
 
@@ -71,12 +132,13 @@ export default function UploadPage() {
     try {
       const res = await papersApi.extract(projectId, paperId, force);
       setStatusMessage(
-        `Extracted "${res.paper_title}" (${res.extraction.paper_type}) — ${res.extraction.claims.length} claims, ${res.extraction.limitations.length} limitations${
-          res.cached ? " (cached)" : ""
-        }.`
+        `Extracted "${res.paper_title}" (${res.extraction?.paper_type || "paper"}) — ${
+          res.extraction?.claims?.length || 0
+        } claims, ${res.extraction?.limitations?.length || 0} limitations${res.cached ? " (cached)" : ""}.`
       );
       await loadPapers();
     } catch (err) {
+      await loadPapers();
       setError(err.message || "Structured extraction failed");
     } finally {
       setExtractingId(null);
@@ -88,10 +150,19 @@ export default function UploadPage() {
     setError("");
     setStatusMessage("");
     try {
-      const results = await papersApi.extractAll(projectId, false);
-      setStatusMessage(`Structured extraction completed for ${results.length} paper(s).`);
+      const allDone = papers.length > 0 && papers.every((p) => getPaperExtractionState(p) === "done");
+      const results = await papersApi.extractAll(projectId, allDone);
+      const okCount = results.filter((r) => r.extraction_status === "done").length;
+      const failItems = results.filter((r) => r.extraction_status === "failed");
+      if (failItems.length > 0) {
+        setStatusMessage(`Extracted ${okCount}/${results.length} paper(s).`);
+        setError(failItems[0].extraction_error || "Some papers failed extraction");
+      } else {
+        setStatusMessage(`Structured extraction completed for ${okCount} paper(s).`);
+      }
       await loadPapers();
     } catch (err) {
+      await loadPapers();
       setError(err.message || "Batch extraction failed");
     } finally {
       setExtractingAll(false);
@@ -156,13 +227,19 @@ export default function UploadPage() {
         {uploading && (
           <div className="space-y-1.5">
             <div className="flex justify-between text-xs font-medium text-slate-600">
-              <span>{uploadProgress < 100 ? "Uploading PDFs..." : "Parsing, chunking & embedding in Chroma..."}</span>
-              <span>{uploadProgress}%</span>
+              <span>
+                {pipelineStage === "extracting"
+                  ? "Extracting structured metadata & rebuilding graph..."
+                  : uploadProgress < 100
+                  ? "Uploading PDFs..."
+                  : "Saving file & parsing text chunks..."}
+              </span>
+              <span>{pipelineStage === "extracting" ? "Extracting" : `${uploadProgress}%`}</span>
             </div>
             <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
               <div
                 className="h-full bg-brand-600 transition-all duration-200"
-                style={{ width: `${uploadProgress}%` }}
+                style={{ width: `${pipelineStage === "extracting" ? 100 : uploadProgress}%` }}
               />
             </div>
           </div>
@@ -175,7 +252,9 @@ export default function UploadPage() {
             className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white text-sm font-semibold transition"
           >
             {uploading && <Loader2 className="w-4 h-4 animate-spin" />}
-            <span>Upload & Ingest</span>
+            <span>
+              {pipelineStage === "extracting" ? "Extracting..." : uploading ? "Uploading..." : "Upload & Extract"}
+            </span>
           </button>
         </div>
       </form>
@@ -192,7 +271,17 @@ export default function UploadPage() {
           <div className="p-10 text-center text-sm text-slate-500">No PDFs uploaded yet.</div>
         ) : (
           <div className="divide-y divide-slate-100">
-            {papers.map((paper) => (
+            {papers.map((paper) => {
+              const extState = getPaperExtractionState(paper);
+              const badgeLabel =
+                extState === "done"
+                  ? "Done"
+                  : extState === "processing"
+                  ? "Extracting"
+                  : extState === "failed"
+                  ? "Failed"
+                  : "Uploaded";
+              return (
               <div key={paper.id} className="px-6 py-4 flex flex-wrap items-center justify-between gap-4">
                 <div className="flex items-start gap-3 min-w-0 flex-1">
                   <div className="w-9 h-9 rounded-lg bg-slate-100 flex items-center justify-center text-slate-600 shrink-0 mt-0.5">
@@ -205,6 +294,11 @@ export default function UploadPage() {
                       {paper.images_count > 0 ? ` • ${paper.images_count} images` : ""}
                       {paper.scanned_pages_count > 0 ? ` • ${paper.scanned_pages_count} scanned` : ""}
                     </div>
+                    {extState === "failed" && paper.extraction_error && (
+                      <div className="text-xs text-red-600 font-medium mt-1">
+                        {paper.extraction_error}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -212,7 +306,7 @@ export default function UploadPage() {
                   <span className="px-2.5 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-700 capitalize">
                     {paper.paper_type}
                   </span>
-                  {paper.vision_status && (
+                  {paper.vision_status && paper.vision_status !== "deferred" && (
                     <span
                       className={`px-2.5 py-1 rounded-full text-xs font-medium ${
                         paper.vision_status.startsWith("completed")
@@ -228,29 +322,42 @@ export default function UploadPage() {
                   )}
                   <span
                     className={`px-2.5 py-1 rounded-full text-xs font-medium ${
-                      paper.status === "extracted"
+                      extState === "done"
                         ? "bg-emerald-50 text-emerald-700"
-                        : paper.status === "failed"
+                        : extState === "failed"
                         ? "bg-red-50 text-red-700"
                         : "bg-blue-50 text-blue-700"
                     }`}
+                    title={paper.extraction_error || undefined}
                   >
-                    {paper.status}
+                    {badgeLabel}
                   </span>
 
                   <button
-                    onClick={() => handleExtractSingle(paper.id, paper.has_extraction)}
-                    disabled={extractingId === paper.id}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-xs font-medium text-slate-700 disabled:opacity-50 transition"
+                    onClick={() => handleExtractSingle(paper.id, extState === "done")}
+                    disabled={extState === "processing" || uploading}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium disabled:opacity-50 transition ${
+                      extState === "failed"
+                        ? "border-red-300 text-red-700 hover:bg-red-50"
+                        : "border-slate-300 text-slate-700 hover:bg-slate-50"
+                    }`}
                   >
-                    {extractingId === paper.id ? (
+                    {extState === "processing" ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : paper.has_extraction ? (
+                    ) : extState === "done" || extState === "failed" ? (
                       <RefreshCw className="w-3.5 h-3.5" />
                     ) : (
                       <Sparkles className="w-3.5 h-3.5 text-brand-600" />
                     )}
-                    <span>{paper.has_extraction ? "Re-extract" : "Extract"}</span>
+                    <span>
+                      {extState === "processing"
+                        ? "Extracting..."
+                        : extState === "failed"
+                        ? "Retry extraction"
+                        : extState === "done"
+                        ? "Re-run extraction"
+                        : "Extract"}
+                    </span>
                   </button>
 
                   <button
@@ -267,7 +374,8 @@ export default function UploadPage() {
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>

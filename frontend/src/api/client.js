@@ -388,6 +388,10 @@ export const gapsApi = {
 
 export const graphApi = {
   get: (projectId) => apiRequest(`/api/projects/${projectId}/graph`),
+  refresh: (projectId) =>
+    apiRequest(`/api/projects/${projectId}/graph/refresh`, {
+      method: "POST",
+    }),
 };
 
 // ============================================================================

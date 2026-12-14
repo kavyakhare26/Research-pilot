@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS papers (
     page_count INTEGER NOT NULL DEFAULT 0,
     paper_type VARCHAR(32) NOT NULL DEFAULT 'empirical' CHECK (paper_type IN ('empirical', 'benchmark', 'review', 'theory')),
     status VARCHAR(50) NOT NULL DEFAULT 'uploaded',
+    extraction_status VARCHAR(32) NOT NULL DEFAULT 'uploaded',
+    extraction_error TEXT,
     vision_status VARCHAR(255),
     images_count INTEGER NOT NULL DEFAULT 0,
     scanned_pages_count INTEGER NOT NULL DEFAULT 0,
@@ -41,6 +43,11 @@ CREATE TABLE IF NOT EXISTS papers (
 
 CREATE INDEX IF NOT EXISTS idx_papers_project_id ON papers(project_id);
 CREATE INDEX IF NOT EXISTS idx_papers_status ON papers(status);
+
+-- Safe idempotent migrations for existing ResearchPilot databases (preserve all papers)
+ALTER TABLE papers ADD COLUMN IF NOT EXISTS extraction_status VARCHAR(32) NOT NULL DEFAULT 'uploaded';
+ALTER TABLE papers ADD COLUMN IF NOT EXISTS extraction_error TEXT;
+CREATE INDEX IF NOT EXISTS idx_papers_extraction_status ON papers(extraction_status);
 
 CREATE TABLE IF NOT EXISTS chunks (
     id SERIAL PRIMARY KEY,

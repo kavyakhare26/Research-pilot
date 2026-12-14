@@ -64,6 +64,8 @@ class Paper(Base):
     page_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     paper_type: Mapped[str] = mapped_column(String(32), default="empirical", nullable=False)
     status: Mapped[str] = mapped_column(String(50), default="uploaded", nullable=False, index=True)
+    extraction_status: Mapped[str] = mapped_column(String(32), default="uploaded", nullable=False, index=True)
+    extraction_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     vision_status: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     images_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     scanned_pages_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -293,6 +295,8 @@ class PaperSummaryResponse(BaseModel):
     page_count: int
     paper_type: str = "empirical"
     status: str
+    extraction_status: str = "uploaded"
+    extraction_error: Optional[str] = None
     vision_status: Optional[str] = None
     images_count: int = 0
     scanned_pages_count: int = 0
@@ -432,7 +436,9 @@ class SourceChunkDetailResponse(BaseModel):
 class PaperExtractionResponse(BaseModel):
     paper_id: int
     paper_title: str
-    extraction: PaperExtractionPayload
+    extraction_status: str = "done"
+    extraction_error: Optional[str] = None
+    extraction: Optional[PaperExtractionPayload] = None
     cached: bool = False
     retried: bool = False
 

@@ -591,8 +591,9 @@ def ingest_pdf_from_path(
     saved_path: Path,
     chunk_size_tokens: Optional[int] = None,
     overlap_tokens: Optional[int] = None,
+    run_vision: bool = False,
 ) -> Tuple[Paper, int]:
-    """Ingest a PDF already saved on disk (streaming-friendly): text + OCR + vision, then batched embeddings."""
+    """Save and parse PDF text into Chroma + PostgreSQL immediately with extraction_status='uploaded'."""
     settings = get_settings()
     c_size = chunk_size_tokens or settings.CHUNK_SIZE_TOKENS
     c_overlap = overlap_tokens if overlap_tokens is not None else settings.CHUNK_OVERLAP_TOKENS
@@ -628,16 +629,19 @@ def ingest_pdf_from_path(
             file_path=str(saved_path),
             page_count=max(total_pages, 1),
             status="uploaded",
-            vision_status="disabled" if not settings.VISION_ENABLED else "queued",
+            extraction_status="uploaded",
+            extraction_error=None,
+            vision_status="disabled" if not settings.VISION_ENABLED else ("queued" if run_vision else "deferred"),
             scanned_pages_count=len(scanned_pages),
         )
         db.add(paper)
         db.flush()  # Assign paper.id
+        logger.info("[upload] text parsed paper_id=%d pages=%d scanned=%d", paper.id, paper.page_count, len(scanned_pages))
 
-        # Phase 1: Render and OCR scanned/low-text pages before loading PyTorch/SentenceTransformer
+        # Phase 1: Scanned-page OCR only when explicitly requested (upload stays decoupled from LLM calls)
         scanned_image_by_page: Dict[int, Path] = {}
         scanned_ocr_pages: List[PageText] = []
-        if scanned_pages and settings.VISION_ENABLED:
+        if run_vision and scanned_pages and settings.VISION_ENABLED:
             try:
                 rendered_scans = _render_scanned_pages(
                     saved_path, paper.id, scanned_pages[: settings.MAX_IMAGES_PER_PAPER]
@@ -668,12 +672,18 @@ def ingest_pdf_from_path(
             db.commit()
             raise ValueError(f"PDF '{safe_name}' has no readable text.")
 
-        # Phase 2: Extract bounded images and run Gemini Vision BEFORE PyTorch embedding allocations
-        extracted_images = extract_images_from_pdf(saved_path, paper.id)
-        paper.images_count = len(extracted_images)
-
+        # Phase 2: Extract bounded images / run Gemini Vision only when run_vision=True (upload skips LLM calls)
         vision_records: List[Dict[str, Any]] = []
-        if not settings.VISION_ENABLED:
+        if run_vision:
+            extracted_images = extract_images_from_pdf(saved_path, paper.id)
+            paper.images_count = len(extracted_images)
+        else:
+            extracted_images = []
+            paper.images_count = 0
+
+        if not run_vision:
+            paper.vision_status = "disabled" if not settings.VISION_ENABLED else "deferred"
+        elif not settings.VISION_ENABLED:
             paper.vision_status = "disabled"
             for img in extracted_images:
                 img.image_path.unlink(missing_ok=True)
@@ -856,9 +866,12 @@ def ingest_pdf_from_path(
         try:
             db.add_all(db_chunks)
             chunk_total = len(db_chunks)
-            paper.status = "ingested"
+            paper.status = "uploaded"
+            paper.extraction_status = "uploaded"
+            paper.extraction_error = None
             db.commit()
             db.refresh(paper)
+            logger.info("[upload] DB write complete paper_id=%d chunks=%d", paper.id, chunk_total)
         except Exception:
             try:
                 collection.delete(ids=chroma_ids)
@@ -879,6 +892,7 @@ def ingest_pdf_file(
     file_bytes: bytes,
     chunk_size_tokens: Optional[int] = None,
     overlap_tokens: Optional[int] = None,
+    run_vision: bool = False,
 ) -> Tuple[Paper, int]:
     """Save PDF bytes to disk, release buffer, and run memory-bounded ingestion."""
     settings = get_settings()
@@ -902,6 +916,7 @@ def ingest_pdf_file(
         saved_path=saved_path,
         chunk_size_tokens=chunk_size_tokens,
         overlap_tokens=overlap_tokens,
+        run_vision=run_vision,
     )
 
 

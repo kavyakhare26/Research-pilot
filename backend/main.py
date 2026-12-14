@@ -26,7 +26,7 @@ from backend.extract import extract_paper_structured
 from backend.gaps import GapDetectionResponse, detect_project_gaps, list_project_gaps
 from backend.graph import PaperGraphResponse, build_paper_graph
 from backend.ingest import delete_paper_artifacts, delete_project_vectors, ingest_pdf_from_path
-from backend.llm import LLMConfigurationError, LLMValidationError, cached_understand_audio
+from backend.llm import LLMConfigurationError, LLMQuotaExceededError, LLMValidationError, cached_understand_audio
 from backend.memory import get_memory_mb, heavy_operation_guard, memory_trace, trim_memory
 from backend.models import (
     AskRequest,
@@ -76,6 +76,7 @@ from backend.vision import (
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
+logging.getLogger("backend").setLevel(logging.INFO)
 
 
 @asynccontextmanager
@@ -184,6 +185,11 @@ async def llm_validation_exception_handler(_, exc: LLMValidationError):
     return JSONResponse(status_code=status.HTTP_502_BAD_GATEWAY, content={"detail": str(exc)})
 
 
+@app.exception_handler(LLMQuotaExceededError)
+async def llm_quota_exception_handler(_, exc: LLMQuotaExceededError):
+    return JSONResponse(status_code=status.HTTP_429_TOO_MANY_REQUESTS, content={"detail": str(exc) or "API quota exceeded"})
+
+
 # ============================================================================
 # Helpers
 # ============================================================================
@@ -234,6 +240,8 @@ def _paper_to_summary(db: Session, paper: Paper) -> PaperSummaryResponse:
         page_count=paper.page_count,
         paper_type=paper.paper_type,
         status=paper.status,
+        extraction_status=paper.extraction_status,
+        extraction_error=paper.extraction_error,
         vision_status=paper.vision_status,
         images_count=paper.images_count,
         scanned_pages_count=paper.scanned_pages_count,
@@ -489,8 +497,9 @@ async def upload_papers(
             )
 
         try:
+            logger.info("[upload] saved filename=%s bytes=%d proj=%d", filename, total_bytes, project_id)
             with heavy_operation_guard(f"upload_paper:proj_{project_id}"):
-                paper, chunk_count = ingest_pdf_from_path(db, project, filename, saved_path)
+                paper, chunk_count = ingest_pdf_from_path(db, project, filename, saved_path, run_vision=False)
         except TimeoutError as exc:
             saved_path.unlink(missing_ok=True)
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
@@ -502,7 +511,7 @@ async def upload_papers(
             PaperUploadItemResponse(
                 paper=_paper_to_summary(db, paper),
                 chunks_created=chunk_count,
-                message=f"Ingested {chunk_count} chunks across {paper.page_count} pages",
+                message=f"Uploaded and parsed {chunk_count} text chunks across {paper.page_count} pages",
             )
         )
     return results
@@ -653,6 +662,24 @@ async def ask_audio_question(
 # ============================================================================
 
 
+@app.get("/api/projects/{project_id}/papers/{paper_id}/status", response_model=PaperSummaryResponse, tags=["Papers"])
+def get_paper_status(
+    project_id: int,
+    paper_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    paper = _get_owned_paper(db, project_id, paper_id, current_user, load_chunks=False)
+    return _paper_to_summary(db, paper)
+
+
+def _rebuild_project_derived_data(db: Session, project_id: int) -> PaperGraphResponse:
+    """Recompute evidence scores, cluster limitations into research gaps, and rebuild graph nodes/edges."""
+    compute_project_evidence_scores(db, project_id, persist=True)
+    detect_project_gaps(db, project_id, allow_fallback=True)
+    return build_paper_graph(db, project_id)
+
+
 @app.post(
     "/api/projects/{project_id}/papers/{paper_id}/extract",
     response_model=PaperExtractionResponse,
@@ -668,7 +695,9 @@ def extract_single_paper(
     paper = _get_owned_paper(db, project_id, paper_id, current_user, load_chunks=False)
     try:
         with heavy_operation_guard(f"extract_paper:{paper_id}"):
-            return extract_paper_structured(db, paper, force=force)
+            result = extract_paper_structured(db, paper, force=force)
+            _rebuild_project_derived_data(db, project_id)
+            return result
     except TimeoutError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
@@ -695,9 +724,39 @@ def extract_all_papers(
     try:
         with heavy_operation_guard(f"extract_all:proj_{project_id}"):
             out: List[PaperExtractionResponse] = []
-            for paper in papers:
-                out.append(extract_paper_structured(db, paper, force=force))
+            for idx, paper in enumerate(papers):
+                if idx > 0 and not (out and out[-1].cached):
+                    time.sleep(1.5)
+                try:
+                    res = extract_paper_structured(db, paper, force=force)
+                    out.append(res)
+                except LLMQuotaExceededError:
+                    out.append(
+                        PaperExtractionResponse(
+                            paper_id=paper.id,
+                            paper_title=paper.title,
+                            extraction_status="failed",
+                            extraction_error="API quota exceeded",
+                            extraction=None,
+                            cached=False,
+                            retried=False,
+                        )
+                    )
+                except Exception as exc:
+                    out.append(
+                        PaperExtractionResponse(
+                            paper_id=paper.id,
+                            paper_title=paper.title,
+                            extraction_status="failed",
+                            extraction_error=str(exc)[:1000],
+                            extraction=None,
+                            cached=False,
+                            retried=False,
+                        )
+                    )
                 trim_memory()
+            if any(item.extraction_status == "done" for item in out):
+                _rebuild_project_derived_data(db, project_id)
             return out
     except TimeoutError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
@@ -1238,11 +1297,37 @@ def get_gaps(
 )
 def get_paper_graph(
     project_id: int,
+    rebuild: bool = Query(default=False),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     _get_owned_project(db, project_id, current_user)
+    if rebuild:
+        try:
+            with heavy_operation_guard(f"graph_rebuild:proj_{project_id}"):
+                return _rebuild_project_derived_data(db, project_id)
+        except TimeoutError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     return build_paper_graph(db, project_id)
+
+
+@app.post(
+    "/api/projects/{project_id}/graph/refresh",
+    response_model=PaperGraphResponse,
+    tags=["Paper Graph"],
+)
+def refresh_paper_graph(
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Re-query extracted fields, recompute evidence & research gap clusters, and rebuild graph edges."""
+    _get_owned_project(db, project_id, current_user)
+    try:
+        with heavy_operation_guard(f"graph_refresh:proj_{project_id}"):
+            return _rebuild_project_derived_data(db, project_id)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
 
 # ============================================================================

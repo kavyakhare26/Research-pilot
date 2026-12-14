@@ -1,6 +1,7 @@
 """Research gap detection: embed limitations, cluster with scikit-learn, synthesize via Gemini."""
 
 import json
+import logging
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
 
@@ -11,6 +12,8 @@ from backend.ingest import get_embedding_model
 from backend.llm import cached_generate_json
 from backend.memory import trim_memory
 from backend.models import Chunk, Gap, Limitation, Paper
+
+logger = logging.getLogger(__name__)
 
 GAP_SYSTEM_INSTRUCTION = (
     "You are a senior research strategist synthesizing open gaps across scientific literature. "
@@ -120,6 +123,7 @@ def detect_project_gaps(
     db: Session,
     project_id: int,
     max_clusters: int = 5,
+    allow_fallback: bool = False,
 ) -> GapDetectionResponse:
     """Embed all paper limitations & review challenges, cluster via KMeans, and synthesize gaps."""
     lims_with_papers = (
@@ -188,21 +192,31 @@ def detect_project_gaps(
             f"JSON Schema:\n{schema_json}"
         )
 
-        synthesis, _, _ = cached_generate_json(
-            db,
-            purpose="gap_synthesis_v1",
-            prompt=prompt,
-            schema_cls=GapSynthesisPayload,
-            system_instruction=GAP_SYSTEM_INSTRUCTION,
-            temperature=0.1,
-        )
+        try:
+            synthesis, _, _ = cached_generate_json(
+                db,
+                purpose="gap_synthesis_v1",
+                prompt=prompt,
+                schema_cls=GapSynthesisPayload,
+                system_instruction=GAP_SYSTEM_INSTRUCTION,
+                temperature=0.1,
+            )
+            gap_statement = synthesis.gap_statement.strip()
+            suggested_direction = synthesis.suggested_direction.strip()
+        except Exception as exc:
+            if not allow_fallback:
+                raise
+            logger.warning("[gaps] synthesis fell back for cluster=%d proj=%d: %s", cluster_idx, project_id, exc)
+            preview = "; ".join(lim.limitation_text[:120] for lim, _ in members[:2])
+            gap_statement = f"Recurring limitation across {len(unique_paper_ids)} paper(s): {preview}"
+            suggested_direction = f"Evaluate and benchmark solutions addressing: {members[0][0].limitation_text[:160]}"
 
         gap_row = Gap(
             project_id=project_id,
             cluster_id=cluster_idx,
             paper_count=len(unique_paper_ids),
-            gap_statement=synthesis.gap_statement.strip(),
-            suggested_direction=synthesis.suggested_direction.strip(),
+            gap_statement=gap_statement,
+            suggested_direction=suggested_direction,
             paper_ids=unique_paper_ids,
         )
         db.add(gap_row)
